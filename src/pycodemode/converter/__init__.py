@@ -1,4 +1,5 @@
 from pycodemode.converter.naming import NameAllocator, to_python_name
+from pycodemode.converter.renderer import render_module, render_tool
 from pycodemode.converter.schema import (
     PreparedParameter,
     PreparedTool,
@@ -13,5 +14,7 @@ __all__ = [
     "TypeConverter",
     "TypeResult",
     "prepare_tool",
+    "render_module",
+    "render_tool",
     "to_python_name",
 ]
