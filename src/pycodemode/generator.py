@@ -1,13 +1,101 @@
 import errno
+import json
 import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from pycodemode.client import DEFAULT_TIMEOUT_SECONDS, Client
 from pycodemode.converter import NameAllocator, prepare_tool, render_module
+from pycodemode.exceptions import PyCodeModeError
 from pycodemode.models import Tool
+
+MAX_TOOLS = 256
+MAX_SCHEMA_DEPTH = 32
+MAX_SCHEMA_BYTES = 256 * 1024
+
+
+def _validate_schema_depth(schema: Any, tool_name: str, label: str) -> None:
+    """
+    Iteratively verify that a JSON schema does not exceed ``MAX_SCHEMA_DEPTH``.
+
+    Uses an explicit stack so deeply nested hostile schemas fail cleanly with
+    ``PyCodeModeError`` instead of triggering ``RecursionError``.
+
+    Args:
+        schema: Raw or frozen JSON schema structure.
+        tool_name: Tool name included in error messages.
+        label: Human-readable location of the schema within the tool.
+
+    Raises:
+        PyCodeModeError: If nesting depth exceeds ``MAX_SCHEMA_DEPTH``.
+    """
+    stack: list[tuple[Any, int]] = [(schema, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > MAX_SCHEMA_DEPTH:
+            raise PyCodeModeError(
+                f"Tool {tool_name!r} {label} exceeds maximum schema depth "
+                f"({MAX_SCHEMA_DEPTH})."
+            )
+        if isinstance(current, Mapping):
+            for value in current.values():
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((value, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
+
+
+def _schema_json_default(obj: Any) -> Any:
+    """
+    Convert frozen mapping containers into plain dicts for size measurement.
+
+    Args:
+        obj: Value not natively serializable by ``json.dumps``.
+
+    Returns:
+        Plain ``dict`` for mappings or string representation otherwise.
+    """
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    return str(obj)
+
+
+def _validate_tool_budgets(tool: Tool) -> None:
+    """
+    Enforce depth and serialized byte-size budgets for a single tool's schemas.
+
+    Args:
+        tool: Internal immutable ``Tool`` model to inspect.
+
+    Raises:
+        PyCodeModeError: If any schema exceeds ``MAX_SCHEMA_DEPTH`` or the
+            combined tool schema size exceeds ``MAX_SCHEMA_BYTES``.
+    """
+    parts: list[tuple[str, Any]] = [
+        ("definitions", tool.definitions),
+        ("output_schema", tool.output_schema),
+    ]
+    for param in tool.parameters:
+        parts.append((f"parameter {param.name!r}", param.schema))
+
+    total_bytes = 0
+    for label, schema in parts:
+        if schema is None:
+            continue
+        _validate_schema_depth(schema, tool.name, label)
+        total_bytes += len(
+            json.dumps(schema, default=_schema_json_default).encode("utf-8")
+        )
+        if total_bytes > MAX_SCHEMA_BYTES:
+            raise PyCodeModeError(
+                f"Tool {tool.name!r} schema size ({total_bytes} bytes) exceeds "
+                f"maximum allowed ({MAX_SCHEMA_BYTES} bytes)."
+            )
 
 
 @dataclass(frozen=True)
@@ -44,13 +132,21 @@ async def generate_from_client(
 
     Raises:
         ConnectionFailedError: Propagated directly if listing tools fails.
+        PyCodeModeError: If the server exceeds ``MAX_TOOLS``,
+            ``MAX_SCHEMA_DEPTH`` or ``MAX_SCHEMA_BYTES``.
     """
     sdk_tools = await client.list_tools()
+    if len(sdk_tools) > MAX_TOOLS:
+        raise PyCodeModeError(
+            f"Server exposed {len(sdk_tools)} tools, exceeding maximum "
+            f"allowed ({MAX_TOOLS})."
+        )
     allocator = NameAllocator()
-    prepared = [
-        prepare_tool(Tool.from_sdk(sdk_tool), allocator=allocator)
-        for sdk_tool in sdk_tools
-    ]
+    prepared = []
+    for sdk_tool in sdk_tools:
+        tool = Tool.from_sdk(sdk_tool)
+        _validate_tool_budgets(tool)
+        prepared.append(prepare_tool(tool, allocator=allocator))
     source = render_module(prepared, module_docstring=module_docstring)
     tool_names = tuple(tool.python_name for tool in prepared)
     return GenerationResult(source=source, tool_names=tool_names, path=None)

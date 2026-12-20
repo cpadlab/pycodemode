@@ -18,6 +18,7 @@ from pycodemode.exceptions import ConnectionFailedError, ToolCallError
 
 _SANDBOX_FILENAME = "<sandbox>"
 _TRUNCATION_MARKER = "\n... [truncated]"
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
 def _apply_resource_limits(max_memory_bytes: int, timeout: float) -> None:
@@ -276,8 +277,20 @@ def main(
     """
     input_stream = sys.stdin if rpc_in is None else rpc_in
     output_stream = sys.stdout if rpc_out is None else rpc_out
-    raw = input_stream.readline()
+    raw = input_stream.readline(MAX_MESSAGE_BYTES + 1)
     if not raw:
+        return 1
+    if len(raw.encode("utf-8")) > MAX_MESSAGE_BYTES:
+        _send_message(
+            output_stream,
+            {
+                "type": "result",
+                "ok": False,
+                "value": None,
+                "stdout": "",
+                "error": "SandboxError: Execute request exceeded maximum allowed size.",
+            },
+        )
         return 1
     request = json.loads(raw)
     result = _execute_request(request, input_stream, output_stream)

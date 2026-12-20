@@ -71,6 +71,30 @@ def _format_monty_error(error: BaseException) -> str:
     return name
 
 
+def _is_missing_result_error(
+    error: BaseException,
+    runtime_error_type: type[BaseException],
+) -> bool:
+    """
+    Check whether a Monty error indicates only that ``result`` is undefined.
+
+    Args:
+        error: Exception raised by ``session.feed_run("result")``.
+        runtime_error_type: ``pydantic_monty.MontyRuntimeError`` class.
+
+    Returns:
+        ``True`` only when ``error`` is a ``MontyRuntimeError`` wrapping
+        ``NameError`` for ``result``.
+    """
+    if not isinstance(error, runtime_error_type):
+        return False
+    inner = error.exception() if hasattr(error, "exception") else None
+    return (
+        isinstance(inner, NameError)
+        and "name 'result' is not defined" in str(inner)
+    )
+
+
 class MontyExecutor:
     """
     Reusable executor running code inside isolated Pydantic Monty sessions.
@@ -81,6 +105,7 @@ class MontyExecutor:
     Attributes:
         _max_memory_bytes: Memory ceiling imposed on every checked-out session.
         _collect_string: ``CollectString`` class from ``pydantic_monty``.
+        _runtime_error_type: ``MontyRuntimeError`` class from ``pydantic_monty``.
         _pool: Reusable ``Monty`` worker subprocess pool.
         _closed: Whether the pool has already been closed.
     """
@@ -106,6 +131,9 @@ class MontyExecutor:
         monty_mod = _load_monty()
         self._max_memory_bytes = max_memory_bytes
         self._collect_string = monty_mod.CollectString
+        self._runtime_error_type: type[BaseException] = getattr(
+            monty_mod, "MontyRuntimeError", RuntimeError
+        )
         self._pool_manager = monty_mod.Monty()
         self._pool = self._pool_manager.__enter__()
         self._closed = False
@@ -193,7 +221,11 @@ class MontyExecutor:
                 )
                 try:
                     value = session.feed_run("result")
-                except Exception:
+                except Exception as error:
+                    if not _is_missing_result_error(
+                        error, self._runtime_error_type
+                    ):
+                        raise
                     value = expr_value
         except Exception as error:
             return SandboxResult(

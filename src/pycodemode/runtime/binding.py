@@ -224,6 +224,10 @@ def bind_source(
     """
     Compile and load generated Python source in an isolated module and bind it.
 
+    Security notice: this function executes ``source`` directly with ``exec``
+    and performs no validation or sandboxing. Only pass trusted source code
+    produced by the pycodemode generator, never untrusted input.
+
     The temporary module is never registered in ``sys.modules``, so repeated
     calls with the same ``module_name`` stay isolated and do not pollute
     global import state.

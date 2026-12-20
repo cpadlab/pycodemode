@@ -16,7 +16,7 @@ from pycodemode.runtime.confine import (
     create_and_assign_windows_job,
     prepare_confinement,
 )
-from pycodemode.runtime.redact import redact_value
+from pycodemode.runtime.redact import redact_text, redact_value
 from pycodemode.runtime.sandbox import SandboxResult
 from pycodemode.runtime.sync import SyncBoundTools
 
@@ -133,19 +133,30 @@ class SubprocessExecutor:
     Resource limits by platform:
         - Wall-clock timeout: enforced by the parent on all platforms
           (``terminate``, then ``kill``), stopping Python loops and blocking
-          C extensions alike.
-        - Memory (``RLIMIT_AS``) and CPU time (``RLIMIT_CPU``): applied in the
-          worker on Linux only. On macOS ``RLIMIT_AS``/``RLIMIT_DATA`` are
-          skipped because CPython raises ``ValueError``; on Windows
-          ``resource`` is unavailable (Job Object limits apply when enabled).
+          C extensions alike. Host-side ``approval_hook`` and tool calls run
+          in a daemon thread bounded by the remaining deadline; if a call
+          blocks past the deadline, ``run`` kills the child and returns a
+          timeout result immediately, leaving the daemon thread detached
+          until it returns or the process exits.
+        - Memory and CPU time:
+            - Linux: ``RLIMIT_AS`` and ``RLIMIT_CPU`` are applied in the
+              worker process.
+            - macOS: **no** memory limit is applied (``RLIMIT_AS`` and
+              ``RLIMIT_DATA`` are skipped because CPython raises
+              ``ValueError``); only the parent wall-clock timeout applies.
+            - Windows: memory and CPU limits are enforced **only** when the
+              Job Object is successfully created and assigned. Under
+              ``confinement="auto"``, falling back to ``"none"`` means no
+              memory limit is active.
 
     Broker controls:
         - ``approval_hook``: optional host callback invoked before each tool
-          call. Returning falsy or raising denies the call with
-          ``PermissionError``.
+          call under the execution deadline. Returning falsy or raising
+          denies the call with ``PermissionError``.
         - ``redact_secrets``: best-effort pattern-based redaction of obvious
           secrets (PEM private keys, ``sk-`` keys, Bearer tokens, common
-          key/value secrets) in tool results and final ``value``. This is a
+          key/value secrets) in tool results, tool and hook error messages,
+          final ``value``, captured ``stdout`` and final ``error``. This is a
           basic safety net, not a guarantee against all credential formats.
         - ``max_result_bytes``: cumulative UTF-8 byte budget for all JSON
           tool results returned during a single ``run``.
@@ -216,6 +227,58 @@ class SubprocessExecutor:
         return self._last_confinement
 
 
+    def _redact_error_text(self, text: str) -> str:
+        """
+        Redact credential patterns from error text when ``redact_secrets`` is on.
+
+        Args:
+            text: Error message string.
+
+        Returns:
+            Redacted or original error string.
+        """
+        return redact_text(text) if self._redact_secrets else text
+
+
+    def _invoke_with_deadline(
+        self,
+        func: Callable[[], Any],
+        deadline: float,
+    ) -> tuple[bool, Any, Exception | None]:
+        """
+        Run a synchronous host callback in a daemon thread bounded by deadline.
+
+        Synchronous Python calls cannot be forcibly cancelled. If ``deadline``
+        expires before ``func`` returns, this method returns immediately and
+        leaves the daemon thread detached until it completes or the process
+        exits.
+
+        Args:
+            func: Zero-argument callable to run on the daemon thread.
+            deadline: ``time.monotonic()`` timestamp for the execution deadline.
+
+        Returns:
+            Tuple of ``(timed_out, value, error)``.
+        """
+        done = threading.Event()
+        outcome: list[Any] = [None, None]
+
+        def _runner() -> None:
+            try:
+                outcome[0] = func()
+            except Exception as error:
+                outcome[1] = error
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_runner, daemon=True)
+        thread.start()
+        remaining = max(0.0, deadline - time.monotonic())
+        if not done.wait(timeout=remaining):
+            return True, None, None
+        return False, outcome[0], outcome[1]
+
+
     def _handle_tool_call(
         self,
         message: dict[str, Any],
@@ -277,18 +340,32 @@ class SubprocessExecutor:
                 0,
             )
         if self._approval_hook is not None:
-            try:
-                approved = bool(self._approval_hook(name, arguments))
-            except Exception as error:
+            hook = self._approval_hook
+            hook_timed_out, approved, hook_error = self._invoke_with_deadline(
+                lambda: bool(hook(name, arguments)),
+                deadline,
+            )
+            if hook_timed_out:
+                return (
+                    {
+                        "type": "tool_result",
+                        "id": call_id,
+                        "ok": False,
+                        "error_type": "SandboxTimeoutError",
+                        "error": "Execution deadline exceeded during approval_hook.",
+                    },
+                    0,
+                )
+            if hook_error is not None:
                 return (
                     {
                         "type": "tool_result",
                         "id": call_id,
                         "ok": False,
                         "error_type": "PermissionError",
-                        "error": (
+                        "error": self._redact_error_text(
                             f"Tool {name!r} denied because approval_hook "
-                            f"failed: {error}"
+                            f"failed: {hook_error}"
                         ),
                     },
                     0,
@@ -305,8 +382,34 @@ class SubprocessExecutor:
                     0,
                 )
 
+        call_timed_out, value, call_error = self._invoke_with_deadline(
+            lambda: tools[name](**arguments),
+            deadline,
+        )
+        if call_timed_out:
+            return (
+                {
+                    "type": "tool_result",
+                    "id": call_id,
+                    "ok": False,
+                    "error_type": "SandboxTimeoutError",
+                    "error": "Execution deadline exceeded during tool call.",
+                },
+                0,
+            )
+        if call_error is not None:
+            return (
+                {
+                    "type": "tool_result",
+                    "id": call_id,
+                    "ok": False,
+                    "error_type": type(call_error).__name__,
+                    "error": self._redact_error_text(str(call_error)),
+                },
+                0,
+            )
+
         try:
-            value = tools[name](**arguments)
             if self._redact_secrets:
                 value = redact_value(value)
             encoded_len = len(json.dumps(value).encode("utf-8"))
@@ -317,7 +420,7 @@ class SubprocessExecutor:
                     "id": call_id,
                     "ok": False,
                     "error_type": type(error).__name__,
-                    "error": str(error),
+                    "error": self._redact_error_text(str(error)),
                 },
                 0,
             )
@@ -367,7 +470,9 @@ class SubprocessExecutor:
                 be non-negative).
 
         Returns:
-            Structured ``SandboxResult`` for the execution.
+            Structured ``SandboxResult`` for the execution. Any runtime,
+            confinement startup, pipe or protocol error is returned with
+            ``ok=False`` instead of raising.
 
         Raises:
             ValueError: If ``timeout <= 0`` or ``max_stdout_chars < 0``.
@@ -376,6 +481,23 @@ class SubprocessExecutor:
             raise ValueError("timeout must be greater than 0.")
         if max_stdout_chars < 0:
             raise ValueError("max_stdout_chars must be non-negative.")
+
+        execute_payload: dict[str, Any] = {
+            "type": "execute",
+            "code": code,
+            "tools": list(tools.names()),
+            "timeout": timeout,
+            "max_stdout_chars": max_stdout_chars,
+            "max_memory_bytes": self._max_memory_bytes,
+        }
+        encoded_request = (json.dumps(execute_payload) + "\n").encode("utf-8")
+        if len(encoded_request) > MAX_MESSAGE_BYTES:
+            return SandboxResult(
+                ok=False,
+                value=None,
+                stdout="",
+                error="SandboxError: Execute request exceeded maximum allowed size.",
+            )
 
         temp_dir = tempfile.mkdtemp(prefix="pycodemode-")
         proc: subprocess.Popen[bytes] | None = None
@@ -412,14 +534,25 @@ class SubprocessExecutor:
             launch_cmd, effective_confinement = prepared
             self._last_confinement = effective_confinement
 
-            proc = subprocess.Popen(
-                launch_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=temp_dir,
-                env=env,
-            )
+            try:
+                proc = subprocess.Popen(
+                    launch_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=temp_dir,
+                    env=env,
+                )
+            except OSError as error:
+                self._last_confinement = None
+                return SandboxResult(
+                    ok=False,
+                    value=None,
+                    stdout="",
+                    error=self._redact_error_text(
+                        f"SandboxError: Failed to launch worker: {error}"
+                    ),
+                )
 
             if effective_confinement == "windows-job":
                 job = create_and_assign_windows_job(
@@ -427,6 +560,7 @@ class SubprocessExecutor:
                 )
                 if job is None:
                     if self._confinement == "required":
+                        self._last_confinement = None
                         return SandboxResult(
                             ok=False,
                             value=None,
@@ -448,17 +582,18 @@ class SubprocessExecutor:
 
             assert proc.stdin is not None
             assert proc.stdout is not None
-            _write_json(
-                proc.stdin,
-                {
-                    "type": "execute",
-                    "code": code,
-                    "tools": list(tools.names()),
-                    "timeout": timeout,
-                    "max_stdout_chars": max_stdout_chars,
-                    "max_memory_bytes": self._max_memory_bytes,
-                },
-            )
+            try:
+                proc.stdin.write(encoded_request)
+                proc.stdin.flush()
+            except OSError as error:
+                return SandboxResult(
+                    ok=False,
+                    value=None,
+                    stdout="",
+                    error=self._redact_error_text(
+                        f"SandboxError: Failed to send execute request: {error}"
+                    ),
+                )
 
             while True:
                 raw, oversized = _read_bounded_line(proc.stdout)
@@ -484,7 +619,18 @@ class SubprocessExecutor:
                         error="SandboxError: Worker exited without returning a result.",
                     )
 
-                message = json.loads(raw.decode("utf-8"))
+                try:
+                    message = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    return SandboxResult(
+                        ok=False,
+                        value=None,
+                        stdout="",
+                        error=self._redact_error_text(
+                            f"SandboxError: Malformed worker message: {error}"
+                        ),
+                    )
+
                 msg_type = message.get("type")
                 if msg_type == "tool_call":
                     calls_made += 1
@@ -496,19 +642,45 @@ class SubprocessExecutor:
                         deadline,
                         result_bytes_used,
                     )
+                    if response.get("error_type") == "SandboxTimeoutError":
+                        return SandboxResult(
+                            ok=False,
+                            value=None,
+                            stdout="",
+                            error=(
+                                "SandboxTimeoutError: "
+                                f"{response.get('error', 'Sandbox execution timed out.')}"
+                            ),
+                        )
                     result_bytes_used += added_bytes
-                    _write_json(proc.stdin, response)
+                    try:
+                        _write_json(proc.stdin, response)
+                    except OSError as error:
+                        return SandboxResult(
+                            ok=False,
+                            value=None,
+                            stdout="",
+                            error=self._redact_error_text(
+                                f"SandboxError: Failed to send tool result: {error}"
+                            ),
+                        )
                 elif msg_type == "result":
                     value = (
                         redact_value(message.get("value"))
                         if self._redact_secrets
                         else message.get("value")
                     )
+                    stdout_text = str(message.get("stdout", ""))
+                    if self._redact_secrets:
+                        stdout_text = redact_text(stdout_text)
+                    error_value = message.get("error")
+                    if error_value is not None and self._redact_secrets:
+                        error_value = redact_text(str(error_value))
                     return SandboxResult(
                         ok=bool(message.get("ok")),
                         value=value,
-                        stdout=str(message.get("stdout", "")),
-                        error=message.get("error"),
+                        stdout=stdout_text,
+                        error=error_value,
                     )
                 else:
                     return SandboxResult(

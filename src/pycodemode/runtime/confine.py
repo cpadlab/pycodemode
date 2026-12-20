@@ -185,6 +185,37 @@ def prepare_confinement(
     return worker_cmd, "none"
 
 
+def _configure_kernel32(kernel32: Any) -> None:
+    """
+    Declare explicit 64-bit-safe ``argtypes`` and ``restype`` for Win32 calls.
+
+    Args:
+        kernel32: ``ctypes.windll.kernel32`` library handle.
+    """
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.OpenProcess.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+
 def create_and_assign_windows_job(
     pid: int,
     max_memory_bytes: int,
@@ -192,6 +223,9 @@ def create_and_assign_windows_job(
 ) -> Any | None:
     """
     Create a Windows Job Object with memory, CPU and kill-on-close limits.
+
+    Configures explicit 64-bit-safe ``ctypes`` prototypes before invoking any
+    Win32 API so ``HANDLE`` values are never truncated to ``c_int``.
 
     Args:
         pid: Process ID of the spawned worker subprocess.
@@ -204,6 +238,7 @@ def create_and_assign_windows_job(
     kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
     if kernel32 is None:
         return None
+    _configure_kernel32(kernel32)
 
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
@@ -282,4 +317,5 @@ def close_windows_job(job: Any) -> None:
     """
     kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
     if kernel32 is not None and job:
+        _configure_kernel32(kernel32)
         kernel32.CloseHandle(job)
