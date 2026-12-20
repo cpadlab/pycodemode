@@ -190,7 +190,10 @@ def _make_tracer(
             and time.monotonic() >= deadline
         ):
             raise SandboxTimeoutError("Sandbox execution timed out.")
-        if previous_trace is not None:
+        if (
+            previous_trace is not None
+            and frame.f_code.co_filename != _SANDBOX_FILENAME
+        ):
             previous_trace(frame, event, arg)
         return trace
 

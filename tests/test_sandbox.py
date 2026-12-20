@@ -252,3 +252,44 @@ def test_tracer_callback_directly():
     expired = _make_tracer(0.0)
     with pytest.raises(SandboxTimeoutError, match="timed out"):
         expired(frame, "line", None)
+
+
+def test_tracer_chains_previous_trace_and_restores_it():
+    """
+    Existing sys.settrace hooks still receive non-sandbox events and are
+    restored after run_code finishes, regardless of Python version.
+    """
+    import sys
+    from types import SimpleNamespace
+
+    from pycodemode.runtime.sandbox import _make_tracer
+
+    seen: list[str] = []
+
+    def recorder(frame, event, arg):
+        seen.append(frame.f_code.co_filename)
+        return recorder
+
+    previous = sys.gettrace()
+    sys.settrace(recorder)
+    try:
+        res = run_code("print('hello')", _make_tools())
+        assert sys.gettrace() is recorder
+    finally:
+        sys.settrace(previous)
+
+    assert res.ok is True
+    assert res.stdout == "hello\n"
+    assert any(name.endswith("sandbox.py") for name in seen)
+    assert "<sandbox>" not in seen
+
+    direct_seen: list[str] = []
+
+    def direct_recorder(frame, event, arg):
+        direct_seen.append(frame.f_code.co_filename)
+        return direct_recorder
+
+    chained = _make_tracer(float("inf"), direct_recorder)
+    host_frame = SimpleNamespace(f_code=SimpleNamespace(co_filename="host.py"))
+    assert chained(host_frame, "line", None) is chained
+    assert direct_seen == ["host.py"]
