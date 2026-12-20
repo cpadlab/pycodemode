@@ -1,10 +1,15 @@
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
 from pycodemode.converter.naming import NameAllocator
-from pycodemode.converter.types import TypeConverter
+from pycodemode.converter.types import (
+    TypeConverter,
+    _child_context,
+    _to_pascal_case,
+)
 from pycodemode.models import MISSING, Tool
 
 _REF_PREFIXES = ("#/$defs/", "#/definitions/")
@@ -147,6 +152,113 @@ def _reachable_definitions(
     return MappingProxyType(ordered)
 
 
+def _rewrite_names(annotation: str, rename_map: Mapping[str, str]) -> str:
+    """
+    Replace colliding synthesized definition names using whole-word matching.
+
+    Args:
+        annotation: Source text of a Python type annotation.
+        rename_map: Mapping from original synthesized name to resolved name.
+
+    Returns:
+        The annotation with whole-identifier replacements applied.
+    """
+    if not rename_map:
+        return annotation
+    pattern = re.compile(
+        r"\b("
+        + "|".join(
+            re.escape(name) for name in sorted(rename_map, key=len, reverse=True)
+        )
+        + r")\b"
+    )
+    return pattern.sub(lambda match: rename_map[match.group(0)], annotation)
+
+
+def _register_generated(
+    generated: tuple[tuple[str, Mapping[str, Any]], ...],
+    merged: dict[str, Any],
+) -> dict[str, str]:
+    """
+    Register synthesized definitions into ``merged``, resolving name collisions.
+
+    Identical ``(name, schema)`` entries are deduplicated. Distinct schemas
+    sharing a name receive ``_2``, ``_3``, ... suffixes so neither overwrites
+    the other silently.
+
+    Args:
+        generated: Synthesized ``(name, frozen_schema)`` pairs.
+        merged: Mutable mapping accumulating definitions for a tool.
+
+    Returns:
+        Rename map of names that changed due to a collision.
+    """
+    rename_map: dict[str, str] = {}
+    for name, schema in generated:
+        if name in merged and merged[name] == schema:
+            continue
+        candidate = name
+        suffix = 2
+        while candidate in merged:
+            candidate = f"{name}_{suffix}"
+            suffix += 1
+        merged[candidate] = schema
+        if candidate != name:
+            rename_map[name] = candidate
+    return rename_map
+
+
+def _apply_rename(
+    refs: frozenset[str], rename_map: Mapping[str, str]
+) -> frozenset[str]:
+    """
+    Apply a collision rename map to a set of reference names.
+
+    Args:
+        refs: Original reference names.
+        rename_map: Mapping from original name to resolved unique name.
+
+    Returns:
+        Updated frozenset of reference names.
+    """
+    if not rename_map:
+        return refs
+    return frozenset(rename_map.get(name, name) for name in refs)
+
+
+def _collect_def_generated(
+    reachable: Mapping[str, Any],
+    converter: TypeConverter,
+) -> tuple[tuple[str, Mapping[str, Any]], ...]:
+    """
+    Collect inline object definitions nested inside reachable ``$defs``.
+
+    Args:
+        reachable: Reachable shared definitions in appearance order.
+        converter: ``TypeConverter`` configured with tool definitions.
+
+    Returns:
+        Ordered tuple of synthesized ``(name, frozen_schema)`` pairs.
+    """
+    found: list[tuple[str, Mapping[str, Any]]] = []
+    for def_name, def_schema in reachable.items():
+        if not isinstance(def_schema, Mapping):
+            continue
+        properties = def_schema.get("properties")
+        if not isinstance(properties, Mapping):
+            continue
+        def_context = _to_pascal_case(def_name)
+        for prop_name, prop_schema in properties.items():
+            prop_result = converter.convert(
+                prop_schema,
+                context=_child_context(def_context, str(prop_name)),
+            )
+            for entry in prop_result.generated:
+                if entry not in found:
+                    found.append(entry)
+    return tuple(found)
+
+
 def prepare_tool(
     tool: Tool, allocator: NameAllocator | None = None
 ) -> PreparedTool:
@@ -160,7 +272,7 @@ def prepare_tool(
 
     Returns:
         A frozen ``PreparedTool`` with resolved Python names, annotations,
-        imports, references and reachable shared definitions.
+        imports, references and reachable shared plus synthesized definitions.
     """
     tool_allocator = allocator if allocator is not None else NameAllocator()
     python_name = tool_allocator.allocate(tool.name)
@@ -172,11 +284,57 @@ def prepare_tool(
     references: set[str] = set()
     ordered_references: list[str] = []
 
+    pending_params: list[tuple[Any, Any]] = []
     for parameter in tool.parameters:
-        type_result = converter.convert(parameter.schema)
-        annotation = type_result.annotation
+        type_result = converter.convert(
+            parameter.schema, context=_to_pascal_case(parameter.name)
+        )
+        pending_params.append((parameter, type_result))
+        ordered_references.extend(
+            sorted(r for r in type_result.references if r in tool.definitions)
+        )
+
+    accepts_kwargs = False
+    kwargs_result = None
+    if tool.additional_properties is True:
+        accepts_kwargs = True
+        imports.add("Any")
+    elif isinstance(tool.additional_properties, Mapping):
+        kwargs_result = converter.convert(
+            tool.additional_properties,
+            context=f"{_to_pascal_case(tool.name)}Kwargs",
+        )
+        accepts_kwargs = True
+        ordered_references.extend(
+            sorted(
+                r for r in kwargs_result.references if r in tool.definitions
+            )
+        )
+
+    return_result = None
+    if tool.output_schema is not None:
+        return_result = converter.convert(
+            tool.output_schema,
+            context=f"{_to_pascal_case(tool.name)}Result",
+        )
+        ordered_references.extend(
+            sorted(
+                r for r in return_result.references if r in tool.definitions
+            )
+        )
+
+    merged_definitions: dict[str, Any] = dict(
+        _reachable_definitions(ordered_references, tool.definitions)
+    )
+
+    for parameter, type_result in pending_params:
+        rename_map = _register_generated(
+            type_result.generated, merged_definitions
+        )
+        annotation = _rewrite_names(type_result.annotation, rename_map)
         if not parameter.required and not parameter.has_default:
             annotation = _make_optional(annotation)
+        param_refs = _apply_rename(type_result.references, rename_map)
 
         prepared_parameters.append(
             PreparedParameter(
@@ -188,38 +346,45 @@ def prepare_tool(
                 has_default=parameter.has_default,
                 default=parameter.default if parameter.has_default else MISSING,
                 imports=type_result.imports,
-                references=type_result.references,
+                references=param_refs,
             )
         )
         imports.update(type_result.imports)
-        references.update(type_result.references)
-        ordered_references.extend(sorted(type_result.references))
+        references.update(param_refs)
 
-    accepts_kwargs = False
     kwargs_annotation: str | None = None
     if tool.additional_properties is True:
-        accepts_kwargs = True
         kwargs_annotation = "Any"
-        imports.add("Any")
-    elif isinstance(tool.additional_properties, Mapping):
-        kwargs_result = converter.convert(tool.additional_properties)
-        accepts_kwargs = True
-        kwargs_annotation = kwargs_result.annotation
+    elif kwargs_result is not None:
+        rename_map = _register_generated(
+            kwargs_result.generated, merged_definitions
+        )
+        kwargs_annotation = _rewrite_names(
+            kwargs_result.annotation, rename_map
+        )
+        kwargs_refs = _apply_rename(kwargs_result.references, rename_map)
         imports.update(kwargs_result.imports)
-        references.update(kwargs_result.references)
-        ordered_references.extend(sorted(kwargs_result.references))
+        references.update(kwargs_refs)
 
-    if tool.output_schema is not None:
-        return_result = converter.convert(tool.output_schema)
-        return_annotation = return_result.annotation
+    if return_result is not None:
+        rename_map = _register_generated(
+            return_result.generated, merged_definitions
+        )
+        return_annotation = _rewrite_names(
+            return_result.annotation, rename_map
+        )
+        return_refs = _apply_rename(return_result.references, rename_map)
         imports.update(return_result.imports)
-        references.update(return_result.references)
-        ordered_references.extend(sorted(return_result.references))
+        references.update(return_refs)
     else:
         return_annotation = "Any"
         imports.add("Any")
 
-    reachable = _reachable_definitions(ordered_references, tool.definitions)
+    def_generated = _collect_def_generated(
+        dict(merged_definitions), converter
+    )
+    _register_generated(def_generated, merged_definitions)
+
     return PreparedTool(
         original_name=tool.name,
         python_name=python_name,
@@ -231,7 +396,7 @@ def prepare_tool(
         return_annotation=return_annotation,
         imports=frozenset(imports),
         references=frozenset(references),
-        definitions=reachable,
+        definitions=MappingProxyType(merged_definitions),
         read_only=tool.read_only,
         destructive=tool.destructive,
         idempotent=tool.idempotent,
