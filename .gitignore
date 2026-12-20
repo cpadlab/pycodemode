@@ -4,3 +4,5 @@ poetry.lock
 .vscode
 **__pycache__**
 .coverage
+.scannerwork
+coverage.xml
