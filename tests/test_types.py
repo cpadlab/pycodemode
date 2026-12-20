@@ -343,3 +343,35 @@ def test_converters_are_independent():
     assert second.convert({"$ref": "#/$defs/Alpha"}) == TypeResult(
         "Any", frozenset({"Any"})
     )
+
+
+def test_nullable_ref_preserves_none_and_reference():
+    """
+    A $ref schema with nullable: true produces <Ref> | None and keeps the reference.
+    """
+    converter = TypeConverter({"Address": {"type": "object"}})
+
+    result = converter.convert({"$ref": "#/$defs/Address", "nullable": True})
+
+    assert result == TypeResult(
+        "Address | None", references=frozenset({"Address"})
+    )
+    assert converter.convert({"$ref": "#/$defs/Missing", "nullable": True}) == TypeResult(
+        "Any", frozenset({"Any"})
+    )
+
+
+def test_any_union_preserves_references_from_other_branches():
+    """
+    Collapsing a union to Any still retains references from sibling branches.
+    """
+    converter = TypeConverter({"Item": {"type": "object"}})
+
+    result = converter.convert(
+        {"anyOf": [{"$ref": "#/$defs/Item"}, {}]}
+    )
+
+    assert result == TypeResult(
+        "Any", frozenset({"Any"}), frozenset({"Item"})
+    )
+    _compile_annotation(result)
