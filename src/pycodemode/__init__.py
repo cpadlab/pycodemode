@@ -17,10 +17,13 @@ from pycodemode.generator import (
 from pycodemode.models import MISSING, Parameter, Tool
 from pycodemode.runtime import (
     BoundTools,
+    SyncBoundTools,
     bind_from_command,
     bind_from_url,
     bind_module,
     bind_source,
+    sync_bind_from_command,
+    sync_bind_from_url,
 )
 
 __all__ = [
@@ -32,6 +35,7 @@ __all__ = [
     "MISSING",
     "Parameter",
     "PyCodeModeError",
+    "SyncBoundTools",
     "Tool",
     "ToolCallError",
     "bind_from_command",
@@ -43,5 +47,7 @@ __all__ = [
     "generate_from_url",
     "generate_to_file_from_command",
     "generate_to_file_from_url",
+    "sync_bind_from_command",
+    "sync_bind_from_url",
     "write_module",
 ]
