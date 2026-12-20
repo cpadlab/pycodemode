@@ -4,12 +4,12 @@ from types import MappingProxyType
 import pytest
 from mcp.types import Tool as SdkTool
 
-from pycodemode.models import Parameter, Tool
+from pycodemode.models import MISSING, Parameter, Tool
 
 
 def test_parameter_defaults_to_no_default_value():
     """
-    A parameter created without default stores None as its default.
+    A parameter created without default stores MISSING and reports no default.
     """
     parameter = Parameter(
         name="path",
@@ -18,7 +18,9 @@ def test_parameter_defaults_to_no_default_value():
         required=True,
     )
 
-    assert parameter.default is None
+    assert parameter.default is MISSING
+    assert parameter.has_default is False
+    assert repr(MISSING) == "MISSING"
 
 
 def test_parameter_is_immutable():
@@ -37,6 +39,30 @@ def test_parameter_is_immutable():
 
     with pytest.raises(TypeError):
         parameter.schema["type"] = "integer"  # type: ignore[index]
+
+
+def test_parameter_freezes_schema_on_manual_construction():
+    """
+    A manually constructed Parameter freezes nested dicts and lists.
+    """
+    raw_schema = {
+        "type": "object",
+        "properties": {"tags": {"type": "array", "enum": ["a", "b"]}},
+    }
+    parameter = Parameter(
+        name="payload",
+        description="Request payload",
+        schema=raw_schema,
+        required=True,
+    )
+
+    assert isinstance(parameter.schema, MappingProxyType)
+    assert isinstance(parameter.schema["properties"], MappingProxyType)
+    assert isinstance(parameter.schema["properties"]["tags"]["enum"], tuple)
+    with pytest.raises(TypeError):
+        parameter.schema["type"] = "string"  # type: ignore[index]
+    raw_schema["type"] = "array"
+    assert parameter.schema["type"] == "object"
 
 
 def test_tool_defaults_to_no_parameters():
@@ -89,7 +115,7 @@ def test_from_sdk_extracts_parameters_in_order():
             description="File path",
             schema=MappingProxyType({"type": "string", "description": "File path"}),
             required=True,
-            default=None,
+            default=MISSING,
         ),
         Parameter(
             name="encoding",
@@ -174,3 +200,26 @@ def test_from_sdk_parameter_without_description_and_explicit_none_default():
     assert tool.parameters[0].description == ""
     assert tool.parameters[0].required is True
     assert tool.parameters[0].default is None
+    assert tool.parameters[0].has_default is True
+
+
+def test_from_sdk_extracts_definitions():
+    """
+    Shared schema definitions are merged from definitions and $defs.
+    """
+    sdk_tool = SdkTool(
+        name="create_item",
+        description="Create an item",
+        inputSchema={
+            "type": "object",
+            "properties": {},
+            "definitions": {"Legacy": {"type": "string"}},
+            "$defs": {"Modern": {"type": "integer"}},
+        },
+    )
+
+    tool = Tool.from_sdk(sdk_tool)
+
+    assert tool.definitions == MappingProxyType(
+        {"Legacy": {"type": "string"}, "Modern": {"type": "integer"}}
+    )
