@@ -221,25 +221,29 @@ def test_broker_rejects_disallowed_tool_and_deadline_and_non_json_value():
     executor = SubprocessExecutor(max_tool_calls=2)
     tools = _make_tools()
 
-    expired = executor._handle_tool_call(
+    expired, expired_bytes = executor._handle_tool_call(
         {"id": 1, "name": "list_directory", "arguments": {"path": "."}},
         {"list_directory"},
         tools,
         1,
         0.0,
+        0,
     )
     assert expired["ok"] is False
     assert expired["error_type"] == "SandboxTimeoutError"
+    assert expired_bytes == 0
 
-    forbidden = executor._handle_tool_call(
+    forbidden, forbidden_bytes = executor._handle_tool_call(
         {"id": 2, "name": "secret_tool", "arguments": {}},
         {"list_directory"},
         tools,
         1,
         float("inf"),
+        0,
     )
     assert forbidden["ok"] is False
     assert forbidden["error_type"] == "PermissionError"
+    assert forbidden_bytes == 0
 
 
 def test_subprocess_helpers_and_protocol_error_branches():
