@@ -433,3 +433,10 @@ def test_worker_main_and_error_branches():
     ):
         runpy.run_path(_worker.__file__, run_name="__main__")
     assert exc_info.value.code == 1
+
+    oversized_buf = io.StringIO()
+    oversized_input = io.StringIO("x" * (_worker.MAX_MESSAGE_BYTES + 10) + "\n")
+    assert _worker.main(oversized_input, oversized_buf) == 1
+    oversized_msg = json.loads(oversized_buf.getvalue())
+    assert oversized_msg["ok"] is False
+    assert "exceeded maximum allowed size" in oversized_msg["error"]

@@ -54,6 +54,14 @@ def _make_fake_monty_module(
         def __call__(self, text: str) -> None:
             self.output += text
 
+    class FakeMontyRuntimeError(RuntimeError):
+        def __init__(self, inner: BaseException) -> None:
+            super().__init__(f"{type(inner).__name__}: {inner}")
+            self._inner = inner
+
+        def exception(self) -> BaseException:
+            return self._inner
+
     class FakeSession:
         def __init__(self, limits: dict[str, Any]) -> None:
             self.limits = limits
@@ -84,8 +92,12 @@ def _make_fake_monty_module(
                 }
             )
             if code == "result":
+                if self.namespace.get("_fail_result_read"):
+                    raise RuntimeError("interpreter crashed")
                 if "result" not in self.namespace:
-                    raise NameError("name 'result' is not defined")
+                    raise FakeMontyRuntimeError(
+                        NameError("name 'result' is not defined")
+                    )
                 return self.namespace["result"]
             if code == "raise_empty":
                 raise TimeoutError()
@@ -126,6 +138,7 @@ def _make_fake_monty_module(
     module = ModuleType("pydantic_monty")
     module.CollectString = FakeCollectString
     module.Monty = FakeMonty
+    module.MontyRuntimeError = FakeMontyRuntimeError
     return module, events
 
 
@@ -225,11 +238,16 @@ def test_monty_executor_runs_tools_limits_stdout_errors_and_isolation():
             assert isolated.error is not None
             assert "NameError" in isolated.error
 
+            result_read_err = executor.run("_fail_result_read = True", tools)
+            assert result_read_err.ok is False
+            assert result_read_err.error == "RuntimeError: interpreter crashed"
+
 
 @pytest.mark.skipif(not _has_monty(), reason="pydantic-monty is not installed")
 def test_monty_real_integration():
     """
-    Real Monty smoke test covering tool call, timeout and memory limits.
+    Real Monty smoke test covering tool call, timeout, memory limits and
+    session isolation across sequential runs on the same executor.
     """
     tools = _make_tools()
     with MontyExecutor(max_memory_bytes=8 * 1024 * 1024) as executor:
@@ -242,3 +260,12 @@ def test_monty_real_integration():
 
         oom = executor.run("x = [0] * 10_000_000", tools, timeout=2.0)
         assert oom.ok is False
+
+        first = executor.run("leaked_var = 99\nresult = leaked_var", tools, timeout=2.0)
+        assert first.ok is True
+        assert first.value == 99
+
+        second = executor.run("leaked_var", tools, timeout=2.0)
+        assert second.ok is False
+        assert second.error is not None
+        assert "NameError" in second.error

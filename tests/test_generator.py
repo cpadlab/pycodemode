@@ -224,3 +224,85 @@ async def test_generate_to_file_failure_leaves_existing_file_intact(tmp_path):
             await generate_to_file_from_command("npx", target)
 
     assert target.read_text(encoding="utf-8") == "keep me\n"
+
+
+async def test_generate_rejects_excessive_tool_count():
+    """
+    Servers exposing more than MAX_TOOLS fail with PyCodeModeError.
+    """
+    from pycodemode.exceptions import PyCodeModeError
+    from pycodemode.generator import MAX_TOOLS, generate_from_client
+
+    tools = [
+        SdkTool(name=f"tool_{index}", inputSchema={})
+        for index in range(MAX_TOOLS + 1)
+    ]
+    client = make_fake_client(tools)
+
+    with pytest.raises(PyCodeModeError, match="exceeding maximum allowed"):
+        await generate_from_client(client)
+
+
+async def test_generate_rejects_excessive_schema_depth_and_size():
+    """
+    Deeply nested or oversized tool schemas fail cleanly with PyCodeModeError.
+    """
+    from pycodemode.exceptions import PyCodeModeError
+    from pycodemode.generator import (
+        MAX_SCHEMA_BYTES,
+        MAX_SCHEMA_DEPTH,
+        _schema_json_default,
+        generate_from_client,
+    )
+
+    nested: dict[str, object] = {"type": "string"}
+    for _ in range(MAX_SCHEMA_DEPTH + 10):
+        nested = {"type": "object", "properties": {"a": nested}}
+
+    deep_client = make_fake_client(
+        [
+            SdkTool(
+                name="deep_tool",
+                inputSchema={"type": "object", "properties": {"x": nested}},
+            )
+        ]
+    )
+    with pytest.raises(PyCodeModeError, match="maximum schema depth"):
+        await generate_from_client(deep_client)
+
+    list_nested: dict[str, object] = {"type": "string"}
+    for _ in range(MAX_SCHEMA_DEPTH + 5):
+        list_nested = {"anyOf": [list_nested]}
+
+    list_client = make_fake_client(
+        [
+            SdkTool(
+                name="list_deep",
+                inputSchema={"type": "object", "properties": {"x": list_nested}},
+            )
+        ]
+    )
+    with pytest.raises(PyCodeModeError, match="maximum schema depth"):
+        await generate_from_client(list_client)
+
+    huge_client = make_fake_client(
+        [
+            SdkTool(
+                name="huge_tool",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "type": "string",
+                            "description": "a" * (MAX_SCHEMA_BYTES + 100),
+                        }
+                    },
+                },
+            )
+        ]
+    )
+    with pytest.raises(PyCodeModeError, match="schema size"):
+        await generate_from_client(huge_client)
+
+    assert _schema_json_default({"k": 1}) == {"k": 1}
+    assert _schema_json_default(object()).startswith("<object object")

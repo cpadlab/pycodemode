@@ -177,6 +177,28 @@ def test_windows_job_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
 
     handle = confine.create_and_assign_windows_job(123, 1024, 5.0)
     assert handle == 11
+    assert kernel32.CreateJobObjectW.argtypes == [ctypes.c_void_p, ctypes.c_wchar_p]
+    assert kernel32.CreateJobObjectW.restype is ctypes.c_void_p
+    assert kernel32.SetInformationJobObject.argtypes == [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    assert kernel32.SetInformationJobObject.restype is ctypes.c_int
+    assert kernel32.OpenProcess.argtypes == [
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    assert kernel32.OpenProcess.restype is ctypes.c_void_p
+    assert kernel32.AssignProcessToJobObject.argtypes == [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    assert kernel32.AssignProcessToJobObject.restype is ctypes.c_int
+    assert kernel32.CloseHandle.argtypes == [ctypes.c_void_p]
+    assert kernel32.CloseHandle.restype is ctypes.c_int
     kernel32.SetInformationJobObject.assert_called_once()
     kernel32.OpenProcess.assert_called_once()
     kernel32.AssignProcessToJobObject.assert_called_once_with(11, 22)
@@ -403,3 +425,215 @@ def test_real_bwrap_confinement() -> None:
         }
     finally:
         secret_file.unlink(missing_ok=True)
+
+
+def test_blocked_tool_and_hook_respect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import time
+
+    def _slow_tool() -> str:
+        time.sleep(3.0)
+        return "too-late"
+
+    def _slow_hook(_name: str, _args: dict[str, Any]) -> bool:
+        time.sleep(3.0)
+        return True
+
+    class _ImmediateCallProc:
+
+        def __init__(self, line: bytes) -> None:
+            self.pid = 1
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(line)
+            self.stderr = io.BytesIO(b"")
+
+
+        def poll(self) -> int:
+            return 0
+
+    call_line = (
+        b'{"type": "tool_call", "id": 1, "name": "slow", "arguments": {}}\n'
+    )
+    monkeypatch.setattr(
+        isolated.subprocess,
+        "Popen",
+        lambda *_a, **_k: _ImmediateCallProc(call_line),
+    )
+
+    executor = SubprocessExecutor(confinement="none")
+    start = time.monotonic()
+    tool_res = executor.run(
+        "result = slow()", _FakeTools({"slow": _slow_tool}), timeout=0.2
+    )
+    elapsed = time.monotonic() - start
+    assert tool_res.ok is False
+    assert tool_res.error is not None
+    assert "SandboxTimeoutError" in tool_res.error
+    assert elapsed < 1.5
+
+    hook_exec = SubprocessExecutor(confinement="none", approval_hook=_slow_hook)
+    start = time.monotonic()
+    hook_res = hook_exec.run(
+        "result = slow()", _FakeTools({"slow": lambda: "fine"}), timeout=0.2
+    )
+    elapsed = time.monotonic() - start
+    assert hook_res.ok is False
+    assert hook_res.error is not None
+    assert "SandboxTimeoutError" in hook_res.error
+    assert elapsed < 1.5
+
+
+def test_redaction_covers_errors_and_stdout() -> None:
+    secret_key = "sk-abcdefghijklmnop1234"
+    bearer = "eyJhbGciOiJIUzI1NiJ9"
+
+    def _failing_tool() -> str:
+        raise RuntimeError(f"upstream failed with {secret_key}")
+
+    def _failing_hook(_name: str, _args: dict[str, Any]) -> bool:
+        raise RuntimeError(f"hook saw Bearer {bearer}")
+
+    tool_exec = SubprocessExecutor(confinement="none", redact_secrets=True)
+    tool_res = tool_exec.run("fail()", _FakeTools({"fail": _failing_tool}))
+    assert tool_res.ok is False
+    assert tool_res.error is not None
+    assert secret_key not in tool_res.error
+    assert redact.REDACTION_MARKER in tool_res.error
+
+    hook_exec = SubprocessExecutor(
+        confinement="none",
+        redact_secrets=True,
+        approval_hook=_failing_hook,
+    )
+    hook_res = hook_exec.run("ok()", _FakeTools({"ok": lambda: "x"}))
+    assert hook_res.ok is False
+    assert hook_res.error is not None
+    assert bearer not in hook_res.error
+    assert redact.REDACTION_MARKER in hook_res.error
+
+    stdout_res = tool_exec.run(
+        f"print('leaked {secret_key}')\n"
+        f"raise ValueError('bad token={bearer}')\n",
+        _FakeTools(),
+    )
+    assert stdout_res.ok is False
+    assert secret_key not in stdout_res.stdout
+    assert bearer not in (stdout_res.error or "")
+    assert redact.REDACTION_MARKER in stdout_res.stdout
+    assert redact.REDACTION_MARKER in (stdout_res.error or "")
+
+
+def test_launch_pipe_malformed_and_oversized_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    executor = SubprocessExecutor(confinement="required")
+    oversized = executor.run(
+        "x = '" + ("a" * (isolated.MAX_MESSAGE_BYTES + 10)) + "'",
+        _FakeTools(),
+    )
+    assert oversized.ok is False
+    assert "exceeded maximum allowed size" in (oversized.error or "")
+
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        isolated,
+        "prepare_confinement",
+        lambda _mode, cmd, _cwd, _env, _pkg: (cmd, "bubblewrap"),
+    )
+
+    def _fail_popen(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("bwrap failed to start")
+
+    monkeypatch.setattr(isolated.subprocess, "Popen", _fail_popen)
+    popen_res = executor.run("result = 1", _FakeTools())
+    assert popen_res.ok is False
+    assert "Failed to launch worker" in (popen_res.error or "")
+    assert executor.last_confinement is None
+
+    def _immediate_exit_popen(*_args: Any, **_kwargs: Any) -> Any:
+        return real_popen(
+            [sys.executable, "-c", "raise SystemExit(1)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    monkeypatch.setattr(isolated.subprocess, "Popen", _immediate_exit_popen)
+    exit_res = executor.run("result = 1", _FakeTools())
+    assert exit_res.ok is False
+    assert "exited without returning a result" in (exit_res.error or "")
+
+    class _FakeProc:
+
+        def __init__(self, stdin: Any, stdout: Any) -> None:
+            self.pid = 1
+            self.stdin = stdin
+            self.stdout = stdout
+            self.stderr = io.BytesIO(b"")
+
+
+        def poll(self) -> int:
+            return 0
+
+    class _BrokenStream:
+
+        def write(self, _data: bytes) -> int:
+            raise BrokenPipeError("pipe closed")
+
+
+        def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        isolated.subprocess,
+        "Popen",
+        lambda *_a, **_k: _FakeProc(_BrokenStream(), io.BytesIO(b"")),
+    )
+    write_fail = executor.run("result = 1", _FakeTools())
+    assert write_fail.ok is False
+    assert "Failed to send execute request" in (write_fail.error or "")
+
+    monkeypatch.setattr(
+        isolated.subprocess,
+        "Popen",
+        lambda *_a, **_k: _FakeProc(io.BytesIO(), io.BytesIO(b"not-json\n")),
+    )
+    bad_json = executor.run("result = 1", _FakeTools())
+    assert bad_json.ok is False
+    assert "Malformed worker message" in (bad_json.error or "")
+
+    class _FailSecondWrite:
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+
+        def write(self, _data: bytes) -> int:
+            self.calls += 1
+            if self.calls >= 2:
+                raise BrokenPipeError("pipe closed on tool_result")
+            return 1
+
+
+        def flush(self) -> None:
+            return None
+
+    tool_call_line = (
+        b'{"type": "tool_call", "id": 1, "name": "ok", "arguments": {}}\n'
+    )
+    monkeypatch.setattr(
+        isolated.subprocess,
+        "Popen",
+        lambda *_a, **_k: _FakeProc(
+            _FailSecondWrite(), io.BytesIO(tool_call_line)
+        ),
+    )
+    tool_write_fail = executor.run(
+        "result = ok()", _FakeTools({"ok": lambda: "hi"})
+    )
+    assert tool_write_fail.ok is False
+    assert "Failed to send tool result" in (tool_write_fail.error or "")
