@@ -1,6 +1,9 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent, Tool
 
 from pycodemode.client import Client
@@ -92,10 +95,15 @@ async def test_from_command_defaults(session):
 
 async def test_from_url_connects_and_initializes(session):
     """
-    Connecting by URL opens streamable HTTP with headers and yields a client.
+    Connecting by URL opens streamable HTTP, closes the client and uses a long read timeout.
     """
+    http_client = MagicMock()
+    http_manager = async_context_manager(http_client)
     with (
-        patch("pycodemode.client.httpx2.AsyncClient") as http_client_class,
+        patch(
+            "pycodemode.client.httpx2.AsyncClient",
+            return_value=http_manager,
+        ) as http_client_class,
         patch(
             "pycodemode.client.streamable_http_client",
             return_value=async_context_manager(("read", "write")),
@@ -110,13 +118,18 @@ async def test_from_url_connects_and_initializes(session):
             headers={"Authorization": "Bearer token"},
         ) as client:
             assert isinstance(client, Client)
+            http_manager.__aexit__.assert_not_awaited()
 
     assert http_client_class.call_args.kwargs["headers"] == {
         "Authorization": "Bearer token"
     }
+    assert http_client_class.call_args.kwargs["timeout"] == httpx2.Timeout(
+        30.0, read=300.0
+    )
+    http_manager.__aexit__.assert_awaited_once()
     http.assert_called_once_with(
         "https://example.com/mcp",
-        http_client=http_client_class.return_value,
+        http_client=http_client,
     )
     session_class.assert_called_once_with(
         "read", "write", read_timeout_seconds=30.0
@@ -128,8 +141,12 @@ async def test_from_url_defaults(session):
     """
     Connecting by URL without headers passes no headers.
     """
+    http_manager = async_context_manager(MagicMock())
     with (
-        patch("pycodemode.client.httpx2.AsyncClient") as http_client_class,
+        patch(
+            "pycodemode.client.httpx2.AsyncClient",
+            return_value=http_manager,
+        ) as http_client_class,
         patch(
             "pycodemode.client.streamable_http_client",
             return_value=async_context_manager(("read", "write")),
@@ -143,6 +160,7 @@ async def test_from_url_defaults(session):
             pass
 
     assert http_client_class.call_args.kwargs["headers"] is None
+    http_manager.__aexit__.assert_awaited_once()
 
 
 async def test_connection_failure_is_wrapped(session):
@@ -239,31 +257,49 @@ async def test_call_tool_without_arguments():
 
 async def test_call_tool_error_result_raises():
     """
-    An error result raises ToolCallError with the server message.
+    An error result raises ToolCallError keeping the server result.
     """
-    session = MagicMock()
-    session.call_tool = AsyncMock(
-        return_value=CallToolResult(
-            content=[TextContent(type="text", text="it broke")],
-            is_error=True,
-        )
+    error_result = CallToolResult(
+        content=[TextContent(type="text", text="it broke")],
+        structured_content={"code": "E_BROKEN"},
+        is_error=True,
     )
+    session = MagicMock()
+    session.call_tool = AsyncMock(return_value=error_result)
 
-    with pytest.raises(ToolCallError, match="it broke"):
+    with pytest.raises(ToolCallError, match="it broke") as exc_info:
         await Client(session).call_tool("ping")
+
+    assert exc_info.value.result is error_result
 
 
 async def test_call_tool_error_without_text_raises():
     """
-    An error result without text raises ToolCallError naming the tool.
+    An error result without text raises ToolCallError naming the tool and keeping the result.
+    """
+    error_result = CallToolResult(content=[], is_error=True)
+    session = MagicMock()
+    session.call_tool = AsyncMock(return_value=error_result)
+
+    with pytest.raises(ToolCallError, match="ping") as exc_info:
+        await Client(session).call_tool("ping")
+
+    assert exc_info.value.result is error_result
+
+
+async def test_call_tool_mcp_error_raises_tool_call_error():
+    """
+    A protocol MCPError during call_tool surfaces as ToolCallError with no result.
     """
     session = MagicMock()
     session.call_tool = AsyncMock(
-        return_value=CallToolResult(content=[], is_error=True)
+        side_effect=MCPError(-32602, "Unknown tool: ping")
     )
 
-    with pytest.raises(ToolCallError, match="ping"):
+    with pytest.raises(ToolCallError, match="Unknown tool: ping") as exc_info:
         await Client(session).call_tool("ping")
+
+    assert exc_info.value.result is None
 
 
 async def test_call_tool_failure_is_wrapped():
@@ -276,4 +312,79 @@ async def test_call_tool_failure_is_wrapped():
     )
 
     with pytest.raises(ConnectionFailedError, match="gone"):
+        await Client(session).call_tool("ping")
+
+
+async def test_connection_cancelled_is_not_wrapped(session):
+    """
+    Cancelling connection setup propagates CancelledError instead of ConnectionFailedError.
+    """
+    session.initialize = AsyncMock(side_effect=asyncio.CancelledError())
+    transport_manager = async_context_manager(("read", "write"))
+    with (
+        patch(
+            "pycodemode.client.stdio_client",
+            return_value=transport_manager,
+        ),
+        patch(
+            "pycodemode.client.ClientSession",
+            return_value=async_context_manager(session),
+        ),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            async with Client.from_command("npx"):
+                pass
+
+    transport_manager.__aexit__.assert_awaited_once()
+
+
+async def test_list_tools_cancelled_is_not_wrapped():
+    """
+    Cancelling list_tools propagates CancelledError instead of ConnectionFailedError.
+    """
+    session = MagicMock()
+    session.list_tools = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await Client(session).list_tools()
+
+
+async def test_call_tool_cancelled_is_not_wrapped():
+    """
+    Cancelling call_tool propagates CancelledError instead of ConnectionFailedError.
+    """
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await Client(session).call_tool("ping")
+
+
+async def test_list_tools_repeated_cursor_raises():
+    """
+    A server repeating a pagination cursor raises ConnectionFailedError instead of looping.
+    """
+    first = Tool(name="one", description="One", inputSchema={})
+    session = MagicMock()
+    session.list_tools = AsyncMock(
+        side_effect=[
+            MagicMock(tools=[first], next_cursor="same"),
+            MagicMock(tools=[first], next_cursor="same"),
+        ]
+    )
+
+    with pytest.raises(ConnectionFailedError, match="same"):
+        await Client(session).list_tools()
+
+    assert session.list_tools.await_count == 2
+
+
+async def test_empty_exception_message_includes_type():
+    """
+    An exception without message text uses its type name in ConnectionFailedError.
+    """
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=TimeoutError())
+
+    with pytest.raises(ConnectionFailedError, match="TimeoutError"):
         await Client(session).call_tool("ping")

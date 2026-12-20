@@ -1,3 +1,5 @@
+from mcp.types import CallToolResult
+
 
 class PyCodeModeError(Exception):
     """
@@ -13,5 +15,25 @@ class ConnectionFailedError(PyCodeModeError):
 
 class ToolCallError(PyCodeModeError):
     """
-    Raised when an MCP tool reports an error result.
+    Raised when an MCP tool call fails or returns an error result.
+
+    Attributes:
+        result: Original ``CallToolResult`` returned by the server
+            when the tool reported an error, or ``None`` when the
+            failure came from a protocol-level error.
     """
+
+
+    def __init__(
+        self, message: str, result: CallToolResult | None = None
+    ) -> None:
+        """
+        Store the error message and the optional server tool result.
+
+        Args:
+            message: Human readable description of the failure.
+            result: Original tool result returned by the server,
+                preserving structured content and non-text blocks.
+        """
+        super().__init__(message)
+        self.result = result

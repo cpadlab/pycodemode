@@ -6,11 +6,13 @@ import httpx2
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, PaginatedRequestParams, Tool
 
 from pycodemode.exceptions import ConnectionFailedError, ToolCallError
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_SSE_READ_TIMEOUT_SECONDS = 300.0
 
 
 def _unwrap(error: BaseException) -> BaseException:
@@ -28,6 +30,20 @@ def _unwrap(error: BaseException) -> BaseException:
     if isinstance(error, BaseExceptionGroup) and error.exceptions:
         return _unwrap(error.exceptions[0])
     return error
+
+
+def _describe(error: BaseException) -> str:
+    """
+    Format an exception as a non-empty error message.
+
+    Args:
+        error: Exception instance to describe.
+
+    Returns:
+        The exception text when non-empty, otherwise the exception
+        class name so error messages are never blank.
+    """
+    return str(error) or type(error).__name__
 
 
 class Client:
@@ -76,25 +92,21 @@ class Client:
             ConnectionFailedError: If the transport cannot be opened
                 or the server fails the initialization handshake.
         """
-        stack = AsyncExitStack()
-        try:
-            streams = await stack.enter_async_context(transport)
-            session = await stack.enter_async_context(
-                ClientSession(
-                    streams[0],
-                    streams[1],
-                    read_timeout_seconds=timeout,
+        async with AsyncExitStack() as stack:
+            try:
+                streams = await stack.enter_async_context(transport)
+                session = await stack.enter_async_context(
+                    ClientSession(
+                        streams[0],
+                        streams[1],
+                        read_timeout_seconds=timeout,
+                    )
                 )
-            )
-            await session.initialize()
-        except BaseException as error:
-            await stack.aclose()
-            cause = _unwrap(error)
-            raise ConnectionFailedError(str(cause)) from cause
-        try:
+                await session.initialize()
+            except Exception as error:
+                cause = _unwrap(error)
+                raise ConnectionFailedError(_describe(cause)) from cause
             yield cls(session)
-        finally:
-            await stack.aclose()
 
 
     @classmethod
@@ -166,13 +178,15 @@ class Client:
             ConnectionFailedError: If the endpoint cannot be reached
                 or the server fails the initialization handshake.
         """
-        http_client = httpx2.AsyncClient(
+        async with httpx2.AsyncClient(
             headers=dict(headers) if headers else None,
-            timeout=httpx2.Timeout(timeout, read=timeout),
-        )
-        transport = streamable_http_client(url, http_client=http_client)
-        async with cls._connect(transport, timeout) as client:
-            yield client
+            timeout=httpx2.Timeout(
+                timeout, read=DEFAULT_SSE_READ_TIMEOUT_SECONDS
+            ),
+        ) as http_client:
+            transport = streamable_http_client(url, http_client=http_client)
+            async with cls._connect(transport, timeout) as client:
+                yield client
 
 
     async def list_tools(self) -> list[Tool]:
@@ -188,11 +202,13 @@ class Client:
             order returned by the server.
 
         Raises:
-            ConnectionFailedError: If the server rejects the request
-                or the session is no longer connected.
+            ConnectionFailedError: If the server rejects the request,
+                repeats a pagination cursor, or the session is no
+                longer connected.
         """
         tools: list[Tool] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         try:
             while True:
                 params = (
@@ -203,9 +219,16 @@ class Client:
                 cursor = result.next_cursor
                 if cursor is None:
                     return tools
-        except BaseException as error:
+                if cursor in seen_cursors:
+                    raise ConnectionFailedError(
+                        f"Server repeated pagination cursor {cursor!r}"
+                    )
+                seen_cursors.add(cursor)
+        except ConnectionFailedError:
+            raise
+        except Exception as error:
             cause = _unwrap(error)
-            raise ConnectionFailedError(str(cause)) from cause
+            raise ConnectionFailedError(_describe(cause)) from cause
 
 
     async def call_tool(
@@ -229,7 +252,8 @@ class Client:
             the server provides it.
 
         Raises:
-            ToolCallError: If the tool reports an error result.
+            ToolCallError: If the tool reports an error result or the
+                server rejects the call with an ``MCPError``.
             ConnectionFailedError: If the call cannot be delivered
                 or the session is no longer connected.
         """
@@ -239,9 +263,11 @@ class Client:
                 dict(arguments) if arguments else None,
                 read_timeout_seconds=timeout,
             )
-        except BaseException as error:
+        except MCPError as error:
+            raise ToolCallError(_describe(error)) from error
+        except Exception as error:
             cause = _unwrap(error)
-            raise ConnectionFailedError(str(cause)) from cause
+            raise ConnectionFailedError(_describe(cause)) from cause
 
         if isinstance(result, CallToolResult) and result.is_error:
             message = " ".join(
@@ -249,5 +275,7 @@ class Client:
                 for block in result.content
                 if getattr(block, "type", None) == "text"
             )
-            raise ToolCallError(message or f"Tool {name!r} failed")
+            raise ToolCallError(
+                message or f"Tool {name!r} failed", result=result
+            )
         return result
