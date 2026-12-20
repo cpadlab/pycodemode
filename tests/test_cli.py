@@ -31,7 +31,7 @@ def test_version_fallback_when_package_not_installed():
     """
     with patch(
         "pycodemode.cli.importlib.metadata.version",
-        side_effect=importlib.metadata.PackageNotFoundError("pycodemode"),
+        side_effect=importlib.metadata.PackageNotFoundError("codemodepy"),
     ):
         assert _get_version() == "0.0.0+unknown"
 

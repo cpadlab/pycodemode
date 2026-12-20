@@ -25,7 +25,7 @@ def _get_version() -> str:
         ``"0.0.0+unknown"`` if metadata is unavailable.
     """
     try:
-        return importlib.metadata.version("pycodemode")
+        return importlib.metadata.version("codemodepy")
     except importlib.metadata.PackageNotFoundError:
         return "0.0.0+unknown"
 

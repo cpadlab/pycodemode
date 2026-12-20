@@ -5,8 +5,8 @@
 Cloudflare's Code Mode generates TypeScript. PyCodeMode is the Python equivalent, with an honest answer to the hard part: how the generated code is executed.
 
 ```bash
-pip install pycodemode
-pip install "pycodemode[monty]"   # adds the isolated Monty executor
+pip install codemodepy
+pip install "codemodepy[monty]"   # adds the isolated Monty executor
 ```
 
 Requires Python 3.11 or newer.
@@ -118,7 +118,7 @@ Every failure of the executed code — syntax, validation, timeout, runtime erro
 | Executor | Isolation | Python coverage | Dependencies |
 | --- | --- | --- | --- |
 | `InProcessExecutor` (default) | Containment only: AST validation, restricted builtins, line-level timeout. **Not a security boundary.** | Restricted (AST-filtered, no imports) | None |
-| `MontyExecutor` | Isolated Rust interpreter, worker subprocess pool, no filesystem, network or environment, mandatory time and memory limits | Subset | `pycodemode[monty]` |
+| `MontyExecutor` | Isolated Rust interpreter, worker subprocess pool, no filesystem, network or environment, mandatory time and memory limits | Subset | `codemodepy[monty]` |
 | `SubprocessExecutor` | Disposable CPython subprocess per run, minimal environment, temporary working directory, tools brokered by the host over RPC, optional OS confinement | Full | None |
 
 `MontyExecutor` is the recommended default for model-generated code. It is the honest Python equivalent of a V8 isolate: the code cannot see your filesystem, network, environment or credentials, and tool calls cross back to the host process, where the MCP connection and credentials live.

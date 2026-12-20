@@ -17,7 +17,7 @@ from pycodemode.runtime.sync import SyncBoundTools
 DEFAULT_MAX_MEMORY_BYTES = 64 * 1024 * 1024
 _INSTALL_HINT = (
     'pydantic-monty is not installed. Install it with: '
-    'pip install "pycodemode[monty]"'
+    'pip install "codemodepy[monty]"'
 )
 
 

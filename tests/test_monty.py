@@ -161,7 +161,7 @@ def test_monty_missing_dependency_raises_clear_error():
         return real_import(name, *args, **kwargs)
 
     with patch("builtins.__import__", side_effect=fake_import):
-        with pytest.raises(SandboxError, match=r'pycodemode\[monty\]'):
+        with pytest.raises(SandboxError, match=r'codemodepy\[monty\]'):
             MontyExecutor()
 
 
