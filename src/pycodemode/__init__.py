@@ -20,6 +20,9 @@ from pycodemode.generator import (
 from pycodemode.models import MISSING, Parameter, Tool
 from pycodemode.runtime import (
     BoundTools,
+    Executor,
+    InProcessExecutor,
+    MontyExecutor,
     SandboxResult,
     SyncBoundTools,
     bind_from_command,
@@ -36,8 +39,11 @@ __all__ = [
     "BoundTools",
     "Client",
     "ConnectionFailedError",
+    "Executor",
     "GenerationResult",
+    "InProcessExecutor",
     "MISSING",
+    "MontyExecutor",
     "Parameter",
     "PyCodeModeError",
     "SandboxError",

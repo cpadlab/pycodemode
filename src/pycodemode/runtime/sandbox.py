@@ -5,13 +5,16 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pycodemode.exceptions import (
     SandboxTimeoutError,
     SandboxValidationError,
 )
 from pycodemode.runtime.sync import SyncBoundTools
+
+if TYPE_CHECKING:
+    from pycodemode.runtime.executor import Executor
 
 _SANDBOX_FILENAME = "<sandbox>"
 _TRUNCATION_MARKER = "\n... [truncated]"
@@ -185,7 +188,7 @@ def _make_tracer(deadline: float) -> Callable[..., Any]:
     return trace
 
 
-def run_code(
+def _run_in_process(
     code: str,
     tools: SyncBoundTools,
     *,
@@ -193,32 +196,17 @@ def run_code(
     max_stdout_chars: int = 10000,
 ) -> SandboxResult:
     """
-    Execute Python code against synchronous bound tools with basic containment.
-
-    This runner executes in-process using AST validation, restricted builtins
-    and line-level ``sys.settrace`` timeout enforcement. It is intended for
-    cooperative or careless model-generated code, NOT untrusted hostile code;
-    use a separate subprocess or container for a true security boundary.
-
-    Validation, timeout and runtime errors from the executed code are all
-    returned as ``SandboxResult(ok=False, ...)`` so callers can feed errors
-    back into a model loop uniformly.
-
-    The timeout stops Python loops cleanly without leaving zombie threads,
-    but cannot interrupt a single blocking C call or slow MCP tool call until
-    that call returns.
+    Execute Python code in-process with AST validation and tracing timeout.
 
     Args:
-        code: Python source code to execute. Common leading indentation is
-            stripped with ``textwrap.dedent``.
+        code: Python source code to execute.
         tools: Live ``SyncBoundTools`` namespace exposed as globals.
         timeout: Maximum execution time in seconds (must be positive).
         max_stdout_chars: Maximum captured ``print`` characters (must be
             non-negative).
 
     Returns:
-        Structured ``SandboxResult`` containing status, return value,
-        captured stdout and optional concise error message.
+        Structured ``SandboxResult`` for the execution.
 
     Raises:
         ValueError: If ``timeout <= 0`` or ``max_stdout_chars < 0``.
@@ -287,4 +275,56 @@ def run_code(
         value=value,
         stdout=capture.getvalue(),
         error=None,
+    )
+
+
+def run_code(
+    code: str,
+    tools: SyncBoundTools,
+    *,
+    timeout: float = 30.0,
+    max_stdout_chars: int = 10000,
+    executor: "Executor | None" = None,
+) -> SandboxResult:
+    """
+    Execute Python code against synchronous bound tools using an executor.
+
+    Without an explicit ``executor``, runs in-process with AST validation,
+    restricted builtins and line-level ``sys.settrace`` timeout enforcement.
+    That default backend is lightweight containment for cooperative or
+    careless code, NOT a security boundary against hostile code; pass
+    ``MontyExecutor`` for isolated execution.
+
+    Validation, timeout and runtime errors from the executed code are all
+    returned as ``SandboxResult(ok=False, ...)`` so callers can feed errors
+    back into a model loop uniformly.
+
+    Args:
+        code: Python source code to execute.
+        tools: Live ``SyncBoundTools`` namespace exposed to the code.
+        timeout: Maximum execution time in seconds (must be positive).
+        max_stdout_chars: Maximum captured ``print`` characters (must be
+            non-negative).
+        executor: Optional executor backend implementing ``Executor``.
+            Defaults to in-process execution when omitted.
+
+    Returns:
+        Structured ``SandboxResult`` containing status, return value,
+        captured stdout and optional concise error message.
+
+    Raises:
+        ValueError: If ``timeout <= 0`` or ``max_stdout_chars < 0``.
+    """
+    if executor is not None:
+        return executor.run(
+            code,
+            tools,
+            timeout=timeout,
+            max_stdout_chars=max_stdout_chars,
+        )
+    return _run_in_process(
+        code,
+        tools,
+        timeout=timeout,
+        max_stdout_chars=max_stdout_chars,
     )
