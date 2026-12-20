@@ -502,3 +502,171 @@ def test_typed_dict_functional_syntax_single_line_and_total_false():
     assert "NotRequired" not in source
     assert headers_type.__required_keys__ == frozenset()
     assert headers_type.__optional_keys__ == frozenset({"x-token"})
+
+
+async def test_memory_server_style_inline_entities_end_to_end():
+    """
+    A memory-style create_entities tool generates EntitiesItem TypedDict,
+    compiles, executes and sends original camelCase keys to call_tool.
+    """
+    tool = prepare_tool(
+        Tool(
+            name="create_entities",
+            description="Create multiple new entities in the knowledge graph.",
+            parameters=(
+                Parameter(
+                    name="entities",
+                    description="Entities to create.",
+                    schema={
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "entityType": {"type": "string"},
+                                "observations": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                            },
+                            "required": ["name", "entityType", "observations"],
+                        },
+                    },
+                    required=True,
+                ),
+            ),
+        )
+    )
+
+    source = render_module([tool])
+    assert source == render_module([tool])
+    namespace = _exec_module(source)
+    assert "class EntitiesItem(TypedDict):" in source
+    assert "entityType: str" in source
+    assert "entities: list[EntitiesItem]" in source
+
+    client = FakeClient(FakeResult(content=["created"]))
+    await namespace["create_entities"](
+        client,
+        entities=[
+            {
+                "name": "Alice",
+                "entityType": "person",
+                "observations": ["likes Python"],
+            }
+        ],
+    )
+    assert client.calls == [
+        (
+            "create_entities",
+            {
+                "entities": [
+                    {
+                        "name": "Alice",
+                        "entityType": "person",
+                        "observations": ["likes Python"],
+                    }
+                ]
+            },
+        )
+    ]
+
+
+def test_cross_tool_inline_collision_and_functional_inline():
+    """
+    Distinct inline objects with the same synthesized name across tools
+    receive _2 suffixes and keep their own rewritten annotations.
+    """
+    first = prepare_tool(
+        Tool(
+            name="alpha",
+            parameters=(
+                Parameter(
+                    name="filter",
+                    description="",
+                    schema={
+                        "type": "object",
+                        "properties": {
+                            "filePath": {"type": "string"},
+                            "content-type": {"type": "string"},
+                            "class": {"type": "integer"},
+                        },
+                        "required": ["filePath"],
+                    },
+                    required=True,
+                ),
+            ),
+        )
+    )
+    second = prepare_tool(
+        Tool(
+            name="beta",
+            parameters=(
+                Parameter(
+                    name="filter",
+                    description="",
+                    schema={
+                        "type": "object",
+                        "properties": {"active": {"type": "boolean"}},
+                        "additionalProperties": True,
+                    },
+                    required=True,
+                ),
+            ),
+        )
+    )
+
+    source = render_module([first, second])
+    namespace = _exec_module(source)
+
+    assert "Filter = TypedDict(" in source
+    assert "class Filter_2(TypedDict, total=False):" in source
+    assert "async def alpha(client: Client, *, filter: Filter) -> Any:" in source
+    assert "async def beta(client: Client, *, filter: Filter_2) -> Any:" in source
+    assert namespace["Filter"].__required_keys__ == frozenset({"filePath"})
+    assert namespace["Filter"].__optional_keys__ == frozenset(
+        {"content-type", "class"}
+    )
+
+
+def test_defs_and_inline_collision_renders_both_typed_dicts():
+    """
+    A $defs definition and an inline object sharing a name both render
+    with distinct names and valid annotations.
+    """
+    tool = prepare_tool(
+        Tool(
+            name="search",
+            definitions={
+                "Filter": {
+                    "type": "object",
+                    "properties": {"saved": {"type": "boolean"}},
+                }
+            },
+            parameters=(
+                Parameter(
+                    "saved_filter",
+                    "",
+                    {"$ref": "#/$defs/Filter"},
+                    required=True,
+                ),
+                Parameter(
+                    "filter",
+                    "",
+                    {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                    required=True,
+                ),
+            ),
+        )
+    )
+
+    source = render_module([tool])
+    _exec_module(source)
+
+    assert "class Filter(TypedDict):" in source
+    assert "class Filter_2(TypedDict):" in source
+    assert "saved_filter: Filter" in source
+    assert "filter: Filter_2" in source

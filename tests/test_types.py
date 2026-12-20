@@ -375,3 +375,135 @@ def test_any_union_preserves_references_from_other_branches():
         "Any", frozenset({"Any"}), frozenset({"Item"})
     )
     _compile_annotation(result)
+
+
+def test_inline_object_naming_examples():
+    """
+    Context-driven inline object synthesis follows the exact PascalCase path rules.
+    """
+    converter = TypeConverter()
+
+    entities = converter.convert(
+        {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "observations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                        },
+                    },
+                },
+            },
+        },
+        context="Entities",
+    )
+    assert entities.annotation == "list[EntitiesItem]"
+    assert [name for name, _ in entities.generated] == [
+        "EntitiesItem",
+        "EntitiesItemObservationsItem",
+    ]
+    assert entities.references == frozenset(
+        {"EntitiesItem", "EntitiesItemObservationsItem"}
+    )
+
+    edits = converter.convert(
+        {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"oldText": {"type": "string"}},
+            },
+        },
+        context="Edits",
+    )
+    assert edits.annotation == "list[EditsItem]"
+    assert [name for name, _ in edits.generated] == ["EditsItem"]
+
+    filt = converter.convert(
+        {"type": "object", "properties": {"active": {"type": "boolean"}}},
+        context="Filter",
+    )
+    assert filt.annotation == "Filter"
+    assert [name for name, _ in filt.generated] == ["Filter"]
+
+    user = converter.convert(
+        {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                }
+            },
+        },
+        context="User",
+    )
+    assert user.annotation == "User"
+    assert [name for name, _ in user.generated] == ["User", "UserAddress"]
+
+    search_result = converter.convert(
+        {"type": "object", "properties": {"total": {"type": "integer"}}},
+        context="SearchResult",
+    )
+    assert search_result.annotation == "SearchResult"
+    assert [name for name, _ in search_result.generated] == ["SearchResult"]
+
+
+def test_inline_object_edge_cases():
+    """
+    Objects with typed additionalProperties, empty properties or no context stay dict.
+    """
+    converter = TypeConverter({"Tag": {"type": "string"}})
+
+    with_typed_extra = converter.convert(
+        {
+            "type": "object",
+            "properties": {
+                "tag": {"$ref": "#/$defs/Tag"},
+                "meta": {
+                    "type": "object",
+                    "properties": {"k": {"type": "string"}},
+                },
+            },
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"v": {"type": "integer"}},
+            },
+        },
+        context="Record",
+    )
+    assert with_typed_extra.annotation == "dict[str, Any]"
+    assert with_typed_extra.references == frozenset(
+        {"Tag", "RecordMeta", "RecordValue"}
+    )
+    assert [name for name, _ in with_typed_extra.generated] == [
+        "RecordMeta",
+        "RecordValue",
+    ]
+
+    empty_props = converter.convert(
+        {"type": "object", "properties": {}}, context="Empty"
+    )
+    assert empty_props == TypeResult("dict[str, Any]", frozenset({"Any"}))
+
+    without_context = converter.convert(
+        {"type": "object", "properties": {"a": {"type": "string"}}}
+    )
+    assert without_context == TypeResult("dict[str, Any]", frozenset({"Any"}))
+
+    repeated = converter.convert(
+        {
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}},
+                {"type": "object", "properties": {"a": {"type": "string"}}},
+            ]
+        },
+        context="Choice",
+    )
+    assert repeated.annotation == "Choice"
+    assert len(repeated.generated) == 1

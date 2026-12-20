@@ -299,3 +299,124 @@ def test_reachable_definitions_transitive_recursive_and_missing():
     assert "Unused" not in prepared.definitions
     assert "DoesNotExist" not in prepared.definitions
     assert prepared.definitions["Root"] is tool.definitions["Root"]
+
+
+def test_inline_inside_defs_and_collisions():
+    """
+    Inline objects inside $defs are synthesized, and collisions with $defs
+    receive _2 suffixes with rewritten annotations instead of overwriting.
+    """
+    tool = Tool(
+        name="search",
+        definitions={
+            "User": {
+                "type": "object",
+                "properties": {
+                    "address": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    }
+                },
+            },
+            "Filter": {
+                "type": "object",
+                "properties": {"existing": {"type": "boolean"}},
+            },
+            "Alias": {"type": "string"},
+            "Flag": True,
+        },
+        parameters=(
+            Parameter(
+                name="user",
+                description="",
+                schema={"$ref": "#/$defs/User"},
+                required=True,
+            ),
+            Parameter(
+                name="filter",
+                description="",
+                schema={
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+                required=True,
+            ),
+            Parameter(
+                name="alias",
+                description="",
+                schema={"$ref": "#/$defs/Alias"},
+                required=False,
+            ),
+            Parameter(
+                name="flag",
+                description="",
+                schema={"$ref": "#/$defs/Flag"},
+                required=False,
+            ),
+        ),
+        output_schema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+        },
+    )
+
+    prepared = prepare_tool(tool)
+    by_name = {p.original_name: p for p in prepared.parameters}
+
+    assert "UserAddress" in prepared.definitions
+    assert by_name["filter"].annotation == "Filter_2"
+    assert by_name["filter"].references == frozenset({"Filter_2"})
+    assert "Filter" in prepared.definitions
+    assert "Filter_2" in prepared.definitions
+    assert prepared.return_annotation == "SearchResult"
+    assert "SearchResult" in prepared.definitions
+
+
+def test_duplicate_identical_inline_deduplicated_in_schema():
+    """
+    An identical inline schema registered twice keeps a single definition.
+    """
+    inline = {"type": "object", "properties": {"id": {"type": "string"}}}
+    tool = Tool(
+        name="sync",
+        definitions={"Payload": inline},
+        parameters=(
+            Parameter("payload", "", inline, required=True),
+        ),
+    )
+
+    prepared = prepare_tool(tool)
+
+    assert list(prepared.definitions.keys()) == ["Payload"]
+    assert prepared.parameters[0].annotation == "Payload"
+    assert prepared.parameters[0].references == frozenset({"Payload"})
+
+
+def test_collect_def_generated_deduplicates_across_properties():
+    """
+    _collect_def_generated deduplicates identical entries returned from $defs.
+    """
+    from pycodemode.converter.schema import _collect_def_generated
+    from pycodemode.converter.types import TypeConverter
+
+    inline = {"type": "object", "properties": {"k": {"type": "string"}}}
+    defs = {
+        "Container": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "anyOf": [inline, inline],
+                }
+            },
+        },
+        "Other": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "object", "properties": {"k": {"type": "string"}}},
+            },
+        },
+    }
+    converter = TypeConverter(defs)
+
+    found = _collect_def_generated(defs, converter)
+    assert len(found) == 2
