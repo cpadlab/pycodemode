@@ -1,7 +1,7 @@
 import keyword
 import re
 
-_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_ACRONYM_BOUNDARY = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _WORD_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
 _INVALID_CHARS = re.compile(r"[^\w]+")
 _REPEATED_UNDERSCORES = re.compile(r"_+")
@@ -23,7 +23,7 @@ def to_python_name(name: str) -> str:
         A deterministic, valid Python identifier in snake_case. Returns
         ``"_"`` when the input is empty or contains only invalid characters.
     """
-    normalized = _ACRONYM_BOUNDARY.sub(r"\1_\2", name)
+    normalized = _ACRONYM_BOUNDARY.sub("_", name)
     normalized = _WORD_BOUNDARY.sub(r"\1_\2", normalized)
     normalized = normalized.lower()
     normalized = _INVALID_CHARS.sub("_", normalized)
