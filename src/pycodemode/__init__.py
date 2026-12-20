@@ -3,6 +3,9 @@ from pycodemode.exceptions import (
     BindingError,
     ConnectionFailedError,
     PyCodeModeError,
+    SandboxError,
+    SandboxTimeoutError,
+    SandboxValidationError,
     ToolCallError,
 )
 from pycodemode.generator import (
@@ -17,11 +20,13 @@ from pycodemode.generator import (
 from pycodemode.models import MISSING, Parameter, Tool
 from pycodemode.runtime import (
     BoundTools,
+    SandboxResult,
     SyncBoundTools,
     bind_from_command,
     bind_from_url,
     bind_module,
     bind_source,
+    run_code,
     sync_bind_from_command,
     sync_bind_from_url,
 )
@@ -35,6 +40,10 @@ __all__ = [
     "MISSING",
     "Parameter",
     "PyCodeModeError",
+    "SandboxError",
+    "SandboxResult",
+    "SandboxTimeoutError",
+    "SandboxValidationError",
     "SyncBoundTools",
     "Tool",
     "ToolCallError",
@@ -47,6 +56,7 @@ __all__ = [
     "generate_from_url",
     "generate_to_file_from_command",
     "generate_to_file_from_url",
+    "run_code",
     "sync_bind_from_command",
     "sync_bind_from_url",
     "write_module",

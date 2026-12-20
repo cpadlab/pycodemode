@@ -19,6 +19,24 @@ class BindingError(PyCodeModeError):
     """
 
 
+class SandboxError(PyCodeModeError):
+    """
+    Base exception for failures inside the pycodemode code sandbox.
+    """
+
+
+class SandboxValidationError(SandboxError):
+    """
+    Raised when sandbox code fails AST validation or compilation.
+    """
+
+
+class SandboxTimeoutError(SandboxError):
+    """
+    Raised when sandbox code exceeds its execution time limit.
+    """
+
+
 class ToolCallError(PyCodeModeError):
     """
     Raised when an MCP tool call fails or returns an error result.
