@@ -88,14 +88,18 @@ def _merge_union(results: list[TypeResult]) -> TypeResult:
     imports: set[str] = set()
     references: set[str] = set()
 
+    has_any = False
     for result in results:
         if result.annotation == "Any":
-            return _ANY
-        if result.annotation not in seen:
+            has_any = True
+        elif result.annotation not in seen:
             seen.add(result.annotation)
             annotations.append(result.annotation)
         imports.update(result.imports)
         references.update(result.references)
+
+    if has_any:
+        return TypeResult("Any", frozenset({"Any"}), frozenset(references))
 
     if len(annotations) == 1:
         return TypeResult(
@@ -178,7 +182,10 @@ class TypeConverter:
             return _ANY
 
         if "$ref" in schema:
-            return self._convert_ref(schema["$ref"])
+            result = self._convert_ref(schema["$ref"])
+            if schema.get("nullable") is True:
+                return _merge_union([result, _NONE])
+            return result
 
         return self._convert_schema_body(
             schema, include_none=schema.get("nullable") is True
