@@ -25,6 +25,13 @@ requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 
+[tool.poetry]
+include = [
+    { path = "SECURITY.md", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
+]
+
+
 [dependency-groups]
 dev = [
     "pytest (>=9.2.0,<10.0.0)",

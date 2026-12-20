@@ -6,3 +6,4 @@ poetry.lock
 .coverage
 .scannerwork
 coverage.xml
+dist
