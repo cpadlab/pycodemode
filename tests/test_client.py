@@ -388,3 +388,102 @@ async def test_empty_exception_message_includes_type():
 
     with pytest.raises(ConnectionFailedError, match="TimeoutError"):
         await Client(session).call_tool("ping")
+
+
+def _wrapping_transport(extra_error=None):
+    """
+    Build a transport whose __aexit__ wraps the body exception in nested groups.
+    """
+    class WrappingTransport:
+        async def __aenter__(self):
+            return ("read", "write")
+
+
+        async def __aexit__(self, exc_type, exc, tb):
+            if exc is None:
+                return False
+            members = [exc] if extra_error is None else [exc, extra_error]
+            inner = BaseExceptionGroup("inner", members)
+            raise BaseExceptionGroup("outer", [inner]) from None
+
+    return WrappingTransport()
+
+
+async def test_connect_exit_unwraps_single_tool_call_error(session):
+    """
+    A ToolCallError wrapped in nested groups on exit is re-raised directly.
+    """
+    with (
+        patch(
+            "pycodemode.client.stdio_client",
+            return_value=_wrapping_transport(),
+        ),
+        patch(
+            "pycodemode.client.ClientSession",
+            return_value=async_context_manager(session),
+        ),
+    ):
+        with pytest.raises(ToolCallError, match="denied"):
+            async with Client.from_command("npx"):
+                raise ToolCallError("denied")
+
+
+async def test_connect_exit_unwraps_single_user_exception(session):
+    """
+    A user ValueError wrapped in nested groups on exit propagates unwrapped.
+    """
+    with (
+        patch(
+            "pycodemode.client.stdio_client",
+            return_value=_wrapping_transport(),
+        ),
+        patch(
+            "pycodemode.client.ClientSession",
+            return_value=async_context_manager(session),
+        ),
+    ):
+        with pytest.raises(ValueError, match="bad input"):
+            async with Client.from_command("npx"):
+                raise ValueError("bad input")
+
+
+async def test_connect_exit_preserves_multi_exception_group(session):
+    """
+    A group containing multiple distinct exceptions propagates as a group.
+    """
+    with (
+        patch(
+            "pycodemode.client.stdio_client",
+            return_value=_wrapping_transport(extra_error=RuntimeError("second")),
+        ),
+        patch(
+            "pycodemode.client.ClientSession",
+            return_value=async_context_manager(session),
+        ),
+    ):
+        with pytest.raises(ExceptionGroup) as exc_info:
+            async with Client.from_command("npx"):
+                raise ValueError("first")
+
+    inner = exc_info.value.exceptions[0]
+    assert isinstance(inner, ExceptionGroup)
+    assert len(inner.exceptions) == 2
+
+
+async def test_connect_exit_unwraps_single_cancelled_error(session):
+    """
+    A CancelledError wrapped in nested groups on exit propagates as CancelledError.
+    """
+    with (
+        patch(
+            "pycodemode.client.stdio_client",
+            return_value=_wrapping_transport(),
+        ),
+        patch(
+            "pycodemode.client.ClientSession",
+            return_value=async_context_manager(session),
+        ),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            async with Client.from_command("npx"):
+                raise asyncio.CancelledError()

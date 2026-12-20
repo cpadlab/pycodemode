@@ -15,20 +15,27 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_SSE_READ_TIMEOUT_SECONDS = 300.0
 
 
-def _unwrap(error: BaseException) -> BaseException:
+def _unwrap(
+    error: BaseException, *, single_only: bool = False
+) -> BaseException:
     """
     Extract the root cause from an exception group.
 
     Args:
-        error: Exception raised by the SDK, possibly an
-            ``ExceptionGroup`` produced by anyio task groups.
+        error: Exception raised by the SDK, possibly a
+            ``BaseExceptionGroup`` produced by anyio task groups.
+        single_only: When ``True``, unwrap a group only while it wraps
+            exactly one nested exception, leaving multi-exception groups
+            intact.
 
     Returns:
-        The first nested exception, unwrapped recursively, or the
-        original exception when it is not a group.
+        The unwrapped root exception, or the original group when
+        ``single_only`` is ``True`` and a group holds multiple exceptions.
     """
     if isinstance(error, BaseExceptionGroup) and error.exceptions:
-        return _unwrap(error.exceptions[0])
+        if single_only and len(error.exceptions) != 1:
+            return error
+        return _unwrap(error.exceptions[0], single_only=single_only)
     return error
 
 
@@ -92,21 +99,27 @@ class Client:
             ConnectionFailedError: If the transport cannot be opened
                 or the server fails the initialization handshake.
         """
-        async with AsyncExitStack() as stack:
-            try:
-                streams = await stack.enter_async_context(transport)
-                session = await stack.enter_async_context(
-                    ClientSession(
-                        streams[0],
-                        streams[1],
-                        read_timeout_seconds=timeout,
+        try:
+            async with AsyncExitStack() as stack:
+                try:
+                    streams = await stack.enter_async_context(transport)
+                    session = await stack.enter_async_context(
+                        ClientSession(
+                            streams[0],
+                            streams[1],
+                            read_timeout_seconds=timeout,
+                        )
                     )
-                )
-                await session.initialize()
-            except Exception as error:
-                cause = _unwrap(error)
-                raise ConnectionFailedError(_describe(cause)) from cause
-            yield cls(session)
+                    await session.initialize()
+                except Exception as error:
+                    cause = _unwrap(error)
+                    raise ConnectionFailedError(_describe(cause)) from cause
+                yield cls(session)
+        except BaseExceptionGroup as group:
+            unwrapped = _unwrap(group, single_only=True)
+            if not isinstance(unwrapped, BaseExceptionGroup):
+                raise unwrapped
+            raise
 
 
     @classmethod
