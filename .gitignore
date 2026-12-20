@@ -1,2 +1,6 @@
 poetry.lock
 .venv
+.pytest**
+.vscode
+**__pycache__**
+.coverage

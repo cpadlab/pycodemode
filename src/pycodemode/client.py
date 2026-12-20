@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.types import Tool
 
 
@@ -80,7 +80,7 @@ class Client:
                 answers with an HTTP error status.
             McpError: If the server fails the initialization handshake.
         """
-        async with streamablehttp_client(url) as (read, write, _):
+        async with streamable_http_client(url) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 yield cls(session)
