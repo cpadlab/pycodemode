@@ -403,3 +403,102 @@ def test_determinism_and_render_tool():
     assert snippet.startswith("async def echo(client: Client, *, text: str) -> str:")
     assert "from typing import" not in snippet
     assert "from pycodemode import Client" not in snippet
+
+
+def test_typed_dict_preserves_original_camelcase_keys():
+    """
+    Valid camelCase property names stay verbatim in class-based TypedDict definitions.
+    """
+    tool = prepare_tool(
+        Tool(
+            name="readDoc",
+            definitions={
+                "Doc": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": {"type": "string"},
+                        "inStock": {"type": "boolean"},
+                    },
+                    "required": ["filePath"],
+                }
+            },
+            output_schema={"$ref": "#/$defs/Doc"},
+        )
+    )
+
+    source = render_module([tool])
+    namespace = _exec_module(source)
+    doc_type = namespace["Doc"]
+
+    assert "class Doc(TypedDict):" in source
+    assert "filePath: str" in source
+    assert "inStock: NotRequired[bool]" in source
+    assert "file_path" not in source
+    assert set(doc_type.__annotations__.keys()) == {"filePath", "inStock"}
+
+
+def test_typed_dict_functional_syntax_for_invalid_and_keyword_keys():
+    """
+    Hyphenated, keyword and digit-prefixed keys force functional TypedDict syntax
+    preserving original keys, required keys and NotRequired optional keys.
+    """
+    tool = prepare_tool(
+        Tool(
+            name="sendPayload",
+            definitions={
+                "Filter": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": {"type": "string"},
+                        "content-type": {"type": "string"},
+                        "class": {"type": "integer"},
+                        "123abc": {"type": "boolean"},
+                    },
+                    "required": ["filePath", "content-type"],
+                }
+            },
+            output_schema={"$ref": "#/$defs/Filter"},
+        )
+    )
+
+    source = render_module([tool])
+    namespace = _exec_module(source)
+    filter_type = namespace["Filter"]
+
+    assert "Filter = TypedDict(" in source
+    assert "class Filter(TypedDict):" not in source
+    assert "'content-type': str" in source
+    assert "'class': NotRequired[int]" in source
+    assert "'123abc': NotRequired[bool]" in source
+    assert filter_type.__required_keys__ == frozenset({"filePath", "content-type"})
+    assert filter_type.__optional_keys__ == frozenset({"class", "123abc"})
+
+
+def test_typed_dict_functional_syntax_single_line_and_total_false():
+    """
+    Short invalid-key TypedDict uses a single line and supports total=False without NotRequired.
+    """
+    tool = prepare_tool(
+        Tool(
+            name="meta",
+            definitions={
+                "Headers": {
+                    "type": "object",
+                    "properties": {
+                        "x-token": {"type": "string"},
+                    },
+                    "additionalProperties": True,
+                }
+            },
+            output_schema={"$ref": "#/$defs/Headers"},
+        )
+    )
+
+    source = render_module([tool])
+    namespace = _exec_module(source)
+    headers_type = namespace["Headers"]
+
+    assert "Headers = TypedDict('Headers', {'x-token': str}, total=False)" in source
+    assert "NotRequired" not in source
+    assert headers_type.__required_keys__ == frozenset()
+    assert headers_type.__optional_keys__ == frozenset({"x-token"})

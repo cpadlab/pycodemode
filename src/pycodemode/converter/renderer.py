@@ -1,8 +1,8 @@
+import keyword
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pycodemode.converter.naming import NameAllocator
 from pycodemode.converter.schema import PreparedParameter, PreparedTool
 from pycodemode.converter.types import TypeConverter, _to_pascal_case
 
@@ -220,6 +220,54 @@ def _rewrite_by_refs(
     return _rewrite_identifiers(annotation, local_map)
 
 
+def _is_valid_field_name(name: str) -> bool:
+    """
+    Check whether a property name is usable in a class-based ``TypedDict``.
+
+    Args:
+        name: Original property name declared by the server.
+
+    Returns:
+        True when the name is a valid Python identifier and not a keyword.
+    """
+    return name.isidentifier() and not keyword.iskeyword(name)
+
+
+def _format_functional_typed_dict(
+    resolved_name: str,
+    fields: Sequence[tuple[str, str]],
+    total_false: bool,
+) -> str:
+    """
+    Render a ``TypedDict`` using the functional syntax for non-identifier keys.
+
+    Args:
+        resolved_name: Unique PascalCase identifier for the ``TypedDict``.
+        fields: Sequence of ``(original_key, annotation)`` pairs.
+        total_false: Whether to append ``total=False``.
+
+    Returns:
+        Single-line or wrapped functional ``TypedDict(...)`` assignment.
+    """
+    items = [f"{repr(name)}: {annotation}" for name, annotation in fields]
+    total_suffix = ", total=False" if total_false else ""
+    single_line = (
+        f"{resolved_name} = TypedDict("
+        f"{repr(resolved_name)}, {{{', '.join(items)}}}{total_suffix})"
+    )
+    if len(single_line) <= _LINE_LENGTH:
+        return single_line
+    entries = "\n".join(f"        {item}," for item in items)
+    closing = "    },\n    total=False,\n)" if total_false else "    },\n)"
+    return (
+        f"{resolved_name} = TypedDict(\n"
+        f"    {repr(resolved_name)},\n"
+        f"    {{\n"
+        f"{entries}\n"
+        f"{closing}"
+    )
+
+
 def _render_definition(
     resolved_name: str,
     schema: Any,
@@ -262,10 +310,9 @@ def _render_definition(
         if not properties:
             return f"{header}\n    pass", imports
 
-        allocator = NameAllocator()
-        lines = [header]
+        fields: list[tuple[str, str]] = []
         for prop_name, prop_schema in properties.items():
-            py_name = allocator.allocate(str(prop_name))
+            raw_name = str(prop_name)
             prop_result = converter.convert(prop_schema)
             annotation = _rewrite_by_refs(
                 prop_result.annotation,
@@ -276,8 +323,13 @@ def _render_definition(
             if prop_name not in required and not total_false:
                 imports.add("NotRequired")
                 annotation = f"NotRequired[{annotation}]"
-            lines.append(f"    {py_name}: {annotation}")
-        return "\n".join(lines), imports
+            fields.append((raw_name, annotation))
+
+        if all(_is_valid_field_name(name) for name, _ in fields):
+            lines = [header, *(f"    {name}: {ann}" for name, ann in fields)]
+            return "\n".join(lines), imports
+
+        return _format_functional_typed_dict(resolved_name, fields, total_false), imports
 
     result = converter.convert(schema)
     annotation = _rewrite_by_refs(
