@@ -106,7 +106,8 @@ class MontyExecutor:
         monty_mod = _load_monty()
         self._max_memory_bytes = max_memory_bytes
         self._collect_string = monty_mod.CollectString
-        self._pool = monty_mod.Monty()
+        self._pool_manager = monty_mod.Monty()
+        self._pool = self._pool_manager.__enter__()
         self._closed = False
 
 
@@ -136,11 +137,7 @@ class MontyExecutor:
         if self._closed:
             return
         self._closed = True
-        close_method = getattr(self._pool, "close", None)
-        if callable(close_method):
-            close_method()
-        else:
-            self._pool.__exit__(None, None, None)
+        self._pool_manager.__exit__(None, None, None)
 
 
     def run(
