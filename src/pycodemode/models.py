@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from mcp.types import Tool as SdkTool
@@ -13,7 +14,8 @@ class Parameter:
         name: Original parameter name as declared by the server.
         description: Human readable description, empty when the
             server does not provide one.
-        schema: Raw JSON Schema fragment describing the parameter.
+        schema: Read-only mapping describing the JSON Schema fragment
+            for this parameter.
         required: Whether the server requires this parameter.
         default: Default value declared by the server, or ``None``
             when the schema does not declare one.
@@ -21,7 +23,7 @@ class Parameter:
 
     name: str
     description: str
-    schema: dict[str, Any]
+    schema: MappingProxyType[str, Any]
     required: bool
     default: Any = None
 
@@ -43,7 +45,6 @@ class Tool:
     description: str
     parameters: tuple[Parameter, ...] = field(default_factory=tuple)
 
-
     @classmethod
     def from_sdk(cls, tool: SdkTool) -> "Tool":
         """
@@ -56,19 +57,27 @@ class Tool:
             The equivalent internal tool, with its parameters
             extracted from the JSON Schema input definition.
         """
-        schema = tool.input_schema or {}
-        properties = schema.get("properties", {})
-        required = set(schema.get("required", []))
+        raw_schema = getattr(tool, "inputSchema", None)
+        if raw_schema is None:
+            raw_schema = getattr(tool, "input_schema", None)
+        schema = raw_schema or {}
+
+        raw_properties = schema.get("properties")
+        properties = raw_properties if isinstance(raw_properties, dict) else {}
+
+        raw_required = schema.get("required")
+        required = set(raw_required) if isinstance(raw_required, (list, tuple, set)) else set()
 
         parameters = tuple(
             Parameter(
                 name=name,
-                description=definition.get("description", ""),
-                schema=definition,
+                description=definition.get("description") or "",
+                schema=MappingProxyType(dict(definition)),
                 required=name in required,
                 default=definition.get("default"),
             )
             for name, definition in properties.items()
+            if isinstance(definition, dict)
         )
 
         return cls(

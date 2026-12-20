@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError
+from types import MappingProxyType
 
 import pytest
 from mcp.types import Tool as SdkTool
@@ -13,7 +14,7 @@ def test_parameter_defaults_to_no_default_value():
     parameter = Parameter(
         name="path",
         description="File path",
-        schema={"type": "string"},
+        schema=MappingProxyType({"type": "string"}),
         required=True,
     )
 
@@ -22,17 +23,20 @@ def test_parameter_defaults_to_no_default_value():
 
 def test_parameter_is_immutable():
     """
-    Parameters are frozen and reject attribute assignment.
+    Parameters are frozen and reject attribute and schema mutation.
     """
     parameter = Parameter(
         name="path",
         description="File path",
-        schema={"type": "string"},
+        schema=MappingProxyType({"type": "string"}),
         required=True,
     )
 
     with pytest.raises(FrozenInstanceError):
         parameter.name = "other"
+
+    with pytest.raises(TypeError):
+        parameter.schema["type"] = "integer"  # type: ignore[index]
 
 
 def test_tool_defaults_to_no_parameters():
@@ -54,9 +58,9 @@ def test_tool_is_immutable():
         tool.name = "pong"
 
 
-def test_from_sdk_extracts_parameters():
+def test_from_sdk_extracts_parameters_in_order():
     """
-    Converting an SDK tool extracts name, description and parameters.
+    Converting an SDK tool extracts name, description and parameters in order.
     """
     sdk_tool = SdkTool(
         name="read_file",
@@ -83,18 +87,20 @@ def test_from_sdk_extracts_parameters():
         Parameter(
             name="path",
             description="File path",
-            schema={"type": "string", "description": "File path"},
+            schema=MappingProxyType({"type": "string", "description": "File path"}),
             required=True,
             default=None,
         ),
         Parameter(
             name="encoding",
             description="Text encoding",
-            schema={
-                "type": "string",
-                "description": "Text encoding",
-                "default": "utf-8",
-            },
+            schema=MappingProxyType(
+                {
+                    "type": "string",
+                    "description": "Text encoding",
+                    "default": "utf-8",
+                }
+            ),
             required=False,
             default="utf-8",
         ),
@@ -132,16 +138,33 @@ def test_from_sdk_without_properties():
     assert tool.parameters == ()
 
 
-def test_from_sdk_parameter_without_description():
+def test_from_sdk_handles_null_properties_and_required():
     """
-    A parameter without description converts to an empty description.
+    Null properties or required fields degrade safely to empty collections.
+    """
+    sdk_tool = SdkTool(
+        name="ping",
+        description="Ping the server",
+        inputSchema={"type": "object", "properties": None, "required": None},
+    )
+
+    tool = Tool.from_sdk(sdk_tool)
+
+    assert tool.parameters == ()
+
+
+def test_from_sdk_parameter_without_description_and_explicit_none_default():
+    """
+    Missing description becomes empty string and explicit null default is preserved.
     """
     sdk_tool = SdkTool(
         name="read_file",
         description="Read a file",
         inputSchema={
             "type": "object",
-            "properties": {"path": {"type": "string"}},
+            "properties": {
+                "path": {"type": "string", "default": None},
+            },
             "required": ["path"],
         },
     )
@@ -150,3 +173,4 @@ def test_from_sdk_parameter_without_description():
 
     assert tool.parameters[0].description == ""
     assert tool.parameters[0].required is True
+    assert tool.parameters[0].default is None
