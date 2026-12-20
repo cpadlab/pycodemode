@@ -165,12 +165,19 @@ def _format_error(error: BaseException) -> str:
     return f"{name}: {error}"
 
 
-def _make_tracer(deadline: float) -> Callable[..., Any]:
+def _make_tracer(
+    deadline: float,
+    previous_trace: Callable[..., Any] | None = None,
+) -> Callable[..., Any]:
     """
     Build a ``sys.settrace`` callback enforcing a monotonic deadline.
 
+    Forwards trace events to ``previous_trace`` when present so debuggers,
+    profilers and trace-based coverage tools remain active inside the sandbox.
+
     Args:
         deadline: ``time.monotonic()`` timestamp after which execution aborts.
+        previous_trace: Existing trace hook returned by ``sys.gettrace()``.
 
     Returns:
         Trace function that raises ``SandboxTimeoutError`` inside sandbox
@@ -183,6 +190,8 @@ def _make_tracer(deadline: float) -> Callable[..., Any]:
             and time.monotonic() >= deadline
         ):
             raise SandboxTimeoutError("Sandbox execution timed out.")
+        if previous_trace is not None:
+            previous_trace(frame, event, arg)
         return trace
 
     return trace
@@ -246,22 +255,26 @@ def _run_in_process(
     namespace.update(tools.as_dict())
 
     deadline = time.monotonic() + timeout
+    error: Exception | None = None
+    expr_value: Any = None
     previous_trace = sys.gettrace()
-    sys.settrace(_make_tracer(deadline))
+    sys.settrace(_make_tracer(deadline, previous_trace))
     try:
         exec(exec_code, namespace)
-        expr_value: Any = None
         if eval_code is not None:
             expr_value = eval(eval_code, namespace)
-    except Exception as error:
+    except Exception as exc:
+        error = exc
+    finally:
+        sys.settrace(previous_trace)
+
+    if error is not None:
         return SandboxResult(
             ok=False,
             value=None,
             stdout=capture.getvalue(),
             error=_format_error(error),
         )
-    finally:
-        sys.settrace(previous_trace)
 
     if "result" in namespace:
         value = namespace["result"]
