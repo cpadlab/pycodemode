@@ -398,7 +398,9 @@ def test_determinism_and_render_tool():
         )
     )
 
-    assert render_module([tool]) == render_module([tool])
+    first_render = render_module([tool])
+    second_render = render_module([tool])
+    assert first_render.encode("utf-8") == second_render.encode("utf-8")
     snippet = render_tool(tool)
     assert snippet.startswith("async def echo(client: Client, *, text: str) -> str:")
     assert "from typing import" not in snippet
