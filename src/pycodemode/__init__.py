@@ -1,5 +1,6 @@
 from pycodemode.client import Client
 from pycodemode.exceptions import (
+    BindingError,
     ConnectionFailedError,
     PyCodeModeError,
     ToolCallError,
@@ -14,8 +15,17 @@ from pycodemode.generator import (
     write_module,
 )
 from pycodemode.models import MISSING, Parameter, Tool
+from pycodemode.runtime import (
+    BoundTools,
+    bind_from_command,
+    bind_from_url,
+    bind_module,
+    bind_source,
+)
 
 __all__ = [
+    "BindingError",
+    "BoundTools",
     "Client",
     "ConnectionFailedError",
     "GenerationResult",
@@ -24,6 +34,10 @@ __all__ = [
     "PyCodeModeError",
     "Tool",
     "ToolCallError",
+    "bind_from_command",
+    "bind_from_url",
+    "bind_module",
+    "bind_source",
     "generate_from_client",
     "generate_from_command",
     "generate_from_url",

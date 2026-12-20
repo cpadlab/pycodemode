@@ -13,6 +13,12 @@ class ConnectionFailedError(PyCodeModeError):
     """
 
 
+class BindingError(PyCodeModeError):
+    """
+    Raised when binding a generated module to an MCP client fails.
+    """
+
+
 class ToolCallError(PyCodeModeError):
     """
     Raised when an MCP tool call fails or returns an error result.
