@@ -26,6 +26,7 @@ build-backend = "poetry.core.masonry.api"
 
 
 [tool.poetry]
+packages = [{ include = "pycodemode", from = "src" }]
 include = [
     { path = "SECURITY.md", format = "sdist" },
     { path = "CHANGELOG.md", format = "sdist" },
