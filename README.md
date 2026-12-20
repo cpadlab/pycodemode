@@ -178,7 +178,7 @@ poetry install --extras monty
 poetry run pytest --cov=pycodemode --cov-report=term-missing
 ```
 
-The test suite covers the package at 100% and validates generation, binding and all three executors against real MCP servers. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+The test suite covers the package at 100% and validates generation, binding and all three executors against real MCP servers. Runnable examples live in [examples/](examples/), and release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
